@@ -1,0 +1,63 @@
+#!/bin/bash
+# Shared settings for the HPC scripts. Edit the paths at the top for your account.
+# Sourced by setup.sh, serve.slurm and eval_grid.slurm.
+
+export SCRATCH_DIR="${SCRATCH_DIR:-/scratch/$USER}"
+export PROJ_DIR="${PROJ_DIR:-$SCRATCH_DIR/svt-agent}"          # where this repo lives
+export HF_HOME="${HF_HOME:-$SCRATCH_DIR/hf}"                    # model weights cache
+export SIF="${SIF:-$SCRATCH_DIR/containers/vllm-openai.sif}"    # vLLM container image
+# Pin a vLLM release once you find one that serves Qwen3.8 on A100; "latest" is a moving target.
+export VLLM_IMAGE="${VLLM_IMAGE:-docker://vllm/vllm-openai:latest}"
+
+# Apptainer on most clusters; older ones call it singularity.
+if command -v apptainer >/dev/null 2>&1; then CT=apptainer; else CT=singularity; fi
+export CT
+
+# ---- model presets -------------------------------------------------------
+# MODEL_KEY picks the weights and the vLLM flags. Add rows as you go.
+# All presets are sized for ONE A100 40 GB.
+model_preset() {
+  local key="$1"
+  QWEN_FLAGS="--reasoning-parser qwen3 --enable-auto-tool-choice --tool-call-parser qwen3_coder"
+  case "$key" in
+    qwen35-4b)   HF_REPO="Qwen/Qwen3.5-4B";  EXTRA="$QWEN_FLAGS"; MAXLEN=32768 ;;
+    qwen35-9b)   HF_REPO="Qwen/Qwen3.5-9B";  EXTRA="$QWEN_FLAGS"; MAXLEN=32768 ;;
+    # TODO: replace with the AWQ/GPTQ INT4 repo you benchmark (see the model card's Quantizations tab).
+    qwen38-27b-int4) HF_REPO="${QWEN38_INT4_REPO:-REPLACE_WITH_Qwen3.8-27B_AWQ_or_GPTQ_repo}"
+                 EXTRA="$QWEN_FLAGS"; MAXLEN=32768 ;;
+    qwen36-35b-a3b-int4) HF_REPO="${QWEN36_MOE_INT4_REPO:-REPLACE_WITH_Qwen3.6-35B-A3B_INT4_repo}"
+                 EXTRA="$QWEN_FLAGS"; MAXLEN=16384 ;;
+    # Gemma 4: check https://recipes.vllm.ai/Google/gemma-4-31B-it for the exact parser flags.
+    gemma4-e4b)  HF_REPO="google/gemma-4-E4B-it"; EXTRA="--enable-auto-tool-choice ${GEMMA_TOOL_FLAGS:-}"; MAXLEN=32768 ;;
+    *) echo "unknown MODEL_KEY '$key'" >&2; return 1 ;;
+  esac
+  export HF_REPO EXTRA MAXLEN
+}
+
+# Start vLLM in the background on this node; waits until it answers /health.
+# Usage: start_vllm <MODEL_KEY> <PORT>
+start_vllm() {
+  local key="$1" port="$2"
+  model_preset "$key" || return 1
+  mkdir -p "$PROJ_DIR/logs"
+  local log="$PROJ_DIR/logs/vllm_${key}_${SLURM_JOB_ID:-local}.log"
+  echo "starting vLLM: $HF_REPO on port $port (log: $log)"
+  # shellcheck disable=SC2086
+  $CT exec --nv -B "$SCRATCH_DIR" --env HF_HOME="$HF_HOME" --env HF_HUB_OFFLINE=1 "$SIF" \
+    vllm serve "$HF_REPO" --served-model-name svt-llm --port "$port" \
+      --max-model-len "$MAXLEN" --gpu-memory-utilization 0.92 \
+      --limit-mm-per-prompt '{"image": 8}' --enable-prefix-caching \
+      $EXTRA > "$log" 2>&1 &
+  VLLM_PID=$!
+  export VLLM_PID
+  for i in $(seq 1 180); do                       # up to 15 min for load + compile
+    if curl -sf "http://localhost:$port/health" >/dev/null; then
+      echo "vLLM up after $((i * 5)) s"; return 0
+    fi
+    if ! kill -0 "$VLLM_PID" 2>/dev/null; then
+      echo "vLLM exited; last log lines:" >&2; tail -40 "$log" >&2; return 1
+    fi
+    sleep 5
+  done
+  echo "vLLM did not come up in time" >&2; tail -40 "$log" >&2; return 1
+}

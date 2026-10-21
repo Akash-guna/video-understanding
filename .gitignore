@@ -1,0 +1,8 @@
+# Downloaded datasets and generated experiment artifacts
+/data/
+/experiments/*/outputs/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/

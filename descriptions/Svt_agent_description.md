@@ -42,7 +42,8 @@ python -m pytest -q tests
 
 ## Run on the HPC (A100 40 GB)
 
-1. Copy the repo to `/scratch/$USER/svt-agent` and check the paths at the top of `hpc/common.sh`.
+1. Clone the repo anywhere under `/scratch/$USER` (the scripts find it from their own location)
+   and check the paths at the top of `hpc/common.sh`. Then `bash hpc/validate.sh` checks the setup on CPU.
 2. On a node with internet: `bash hpc/setup.sh`. This pulls the vLLM container, downloads
    Qwen3.5-4B and 9B, and writes the demo data. Compute jobs run with `HF_HUB_OFFLINE=1`.
 3. In `hpc/serve.slurm` and `hpc/eval_grid.slurm`, set the two lines marked `EDIT`
@@ -52,7 +53,7 @@ python -m pytest -q tests
    text-only by default (`TEXT_ONLY=1`), so pass `--no-verify`; serve with `TEXT_ONLY=0`
    to test the image verifier:
    ```bash
-   cd /scratch/$USER/svt-agent && mkdir -p logs
+   cd /scratch/$USER/<repo> && mkdir -p logs
    MODEL_KEY=qwen35-4b sbatch hpc/serve.slurm
    # then, from another shell on that node (srun --jobid=<id> --pty bash):
    source hpc/common.sh

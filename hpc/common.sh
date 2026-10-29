@@ -18,14 +18,17 @@ export CT
 # All presets are sized for ONE A100 40 GB.
 model_preset() {
   local key="$1"
+  # Tool-call parsers per model card: Qwen3.5/3.6 use qwen3_coder, Qwen3.8 uses qwen3_xml.
   QWEN_FLAGS="--reasoning-parser qwen3 --enable-auto-tool-choice --tool-call-parser qwen3_coder"
+  QWEN38_FLAGS="--reasoning-parser qwen3 --enable-auto-tool-choice --tool-call-parser qwen3_xml"
   case "$key" in
     qwen35-4b)   HF_REPO="Qwen/Qwen3.5-4B";  EXTRA="$QWEN_FLAGS"; MAXLEN=32768 ;;
     qwen35-9b)   HF_REPO="Qwen/Qwen3.5-9B";  EXTRA="$QWEN_FLAGS"; MAXLEN=32768 ;;
-    # TODO: replace with the AWQ/GPTQ INT4 repo you benchmark (see the model card's Quantizations tab).
-    qwen38-27b-int4) HF_REPO="${QWEN38_INT4_REPO:-REPLACE_WITH_Qwen3.8-27B_AWQ_or_GPTQ_repo}"
-                 EXTRA="$QWEN_FLAGS"; MAXLEN=32768 ;;
-    qwen36-35b-a3b-int4) HF_REPO="${QWEN36_MOE_INT4_REPO:-REPLACE_WITH_Qwen3.6-35B-A3B_INT4_repo}"
+    # No official INT4 from Qwen. RedHatAI's is W4A16 compressed-tensors (llm-compressor), runs on Ampere.
+    qwen38-27b-int4) HF_REPO="${QWEN38_INT4_REPO:-RedHatAI/Qwen3.8-27B-INT4}"
+                 EXTRA="$QWEN38_FLAGS"; MAXLEN=32768 ;;
+    # Community AWQ (4-bit, group 128); RedHatAI only has FP8/NVFP4 here, which don't fit or run on A100 40 GB.
+    qwen36-35b-a3b-int4) HF_REPO="${QWEN36_MOE_INT4_REPO:-QuantTrio/Qwen3.6-35B-A3B-AWQ}"
                  EXTRA="$QWEN_FLAGS"; MAXLEN=16384 ;;
     # Gemma 4: check https://recipes.vllm.ai/Google/gemma-4-31B-it for the exact parser flags.
     gemma4-e4b)  HF_REPO="google/gemma-4-E4B-it"; EXTRA="--enable-auto-tool-choice ${GEMMA_TOOL_FLAGS:-}"; MAXLEN=32768 ;;
@@ -34,11 +37,18 @@ model_preset() {
   export HF_REPO EXTRA MAXLEN
 }
 
+# TEXT_ONLY=1 (default) serves the planner without the vision encoder, freeing memory for
+# KV cache. The planner never sees images; set TEXT_ONLY=0 to serve the image verifier.
+export TEXT_ONLY="${TEXT_ONLY:-1}"
+
 # Start vLLM in the background on this node; waits until it answers /health.
 # Usage: start_vllm <MODEL_KEY> <PORT>
 start_vllm() {
   local key="$1" port="$2"
   model_preset "$key" || return 1
+  local mm_flags
+  if [ "$TEXT_ONLY" = 1 ]; then mm_flags="--language-model-only"
+  else mm_flags="--limit-mm-per-prompt {\"image\":8}"; fi
   mkdir -p "$PROJ_DIR/logs"
   local log="$PROJ_DIR/logs/vllm_${key}_${SLURM_JOB_ID:-local}.log"
   echo "starting vLLM: $HF_REPO on port $port (log: $log)"
@@ -46,7 +56,7 @@ start_vllm() {
   $CT exec --nv -B "$SCRATCH_DIR" --env HF_HOME="$HF_HOME" --env HF_HUB_OFFLINE=1 "$SIF" \
     vllm serve "$HF_REPO" --served-model-name svt-llm --port "$port" \
       --max-model-len "$MAXLEN" --gpu-memory-utilization 0.92 \
-      --limit-mm-per-prompt '{"image": 8}' --enable-prefix-caching \
+      $mm_flags --enable-prefix-caching \
       $EXTRA > "$log" 2>&1 &
   VLLM_PID=$!
   export VLLM_PID

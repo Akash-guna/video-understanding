@@ -48,21 +48,24 @@ python -m pytest -q tests
 3. In `hpc/serve.slurm` and `hpc/eval_grid.slurm`, set the two lines marked `EDIT`
    (partition and A100 gres name).
 4. **Smoke test on the 4B model first.** It checks that this vLLM build runs the Qwen3.5
-   architecture on Ampere and that `qwen3_coder` parses its tool calls:
+   architecture on Ampere and that `qwen3_coder` parses its tool calls. Servers start
+   text-only by default (`TEXT_ONLY=1`), so pass `--no-verify`; serve with `TEXT_ONLY=0`
+   to test the image verifier:
    ```bash
    cd /scratch/$USER/svt-agent && mkdir -p logs
    MODEL_KEY=qwen35-4b sbatch hpc/serve.slurm
    # then, from another shell on that node (srun --jobid=<id> --pty bash):
    source hpc/common.sh
    apptainer exec -B /scratch/$USER $SIF python -m svt_agent.run --svt data/demo.svt.jsonl \
-       --question "When does the ball start rolling?" --base-url http://localhost:<port>/v1 --model svt-llm
+       --question "When does the ball start rolling?" --base-url http://localhost:<port>/v1 --model svt-llm \
+       --no-verify
    ```
 5. Run the grid, one job per model; results accumulate in `results/grid.csv`:
    ```bash
    for m in qwen35-4b qwen35-9b; do MODEL_KEY=$m sbatch hpc/eval_grid.slurm; done
    ```
-6. For Qwen3.8-27B, pick an AWQ or GPTQ INT4 repo, put it in `qwen38-27b-int4` in
-   `hpc/common.sh`, run `bash hpc/setup.sh qwen38-27b-int4`, then submit it like the others.
+6. For Qwen3.8-27B, run `bash hpc/setup.sh qwen38-27b-int4` (defaults to
+   `RedHatAI/Qwen3.8-27B-INT4`; override with `QWEN38_INT4_REPO`), then submit it like the others.
 
 ## Plugging in your real SVT
 
@@ -88,6 +91,7 @@ over your own videos described in the planning doc.
 - **`smolagents` CodeAgent arm** isn't built yet.
 - **LoRA training** isn't included; the vLLM side is just `--enable-lora --lora-modules svt=<dir>`.
 - **Gemma 4 preset** leaves the tool-parser flags blank; take them from the vLLM recipe.
-- **`--tool-call-parser qwen3_coder`** comes from the Qwen3.6 card. Confirm it for Qwen3.8.
+- **Tool-call parsers**: `qwen3_coder` for Qwen3.5/3.6 (from their cards), `qwen3_xml` for
+  Qwen3.8 (from the RedHatAI INT4 card). Check `tool_errors` in the smoke test either way.
 - **Distance thresholds** are in pixels by default, so they depend on resolution.
   `normalize: "person_height"` makes them scale-free and is the better default for real video.

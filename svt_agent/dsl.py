@@ -17,6 +17,7 @@ Example (the proposal's ARGMIN_OVER_TIME(DISTANCE(...))):
 """
 from __future__ import annotations
 
+import json
 from typing import Annotated, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -156,6 +157,12 @@ class QuerySVT(BaseModel):
         # Models often drop the wrapper and send the query object itself. Accept both.
         if isinstance(data, dict) and "q" not in data and "query" in data:
             return {"q": data}
+        # XML-style tool parsers (qwen3_coder) can pass the nested query as a JSON string.
+        if isinstance(data, dict) and isinstance(data.get("q"), str):
+            try:
+                return {**data, "q": json.loads(data["q"])}
+            except json.JSONDecodeError:
+                pass  # leave it to the schema error
         return data
 
 

@@ -52,6 +52,19 @@ def test_bare_query_accepted_without_wrapper(svt):
                                                   if k != "query"}}).count == 3
 
 
+def test_query_sent_as_json_string_accepted(svt):
+    # What Qwen3.5 + qwen3_coder actually sent in the first GPU smoke test.
+    args = {"q": json.dumps(gold("touch_count"))}
+    assert Executor(svt).run(dsl.parse_query(args)).count == 3
+
+
+def test_query_param_declares_object_type(svt):
+    from svt_agent.llm import CostLog
+    from svt_agent.tools import ToolBox
+    spec = next(t for t in ToolBox(svt, CostLog()).specs() if t["function"]["name"] == "query_svt")
+    assert spec["function"]["parameters"]["properties"]["q"]["type"] == "object"
+
+
 def test_schema_errors_are_readable():
     with pytest.raises(Exception) as e:
         dsl.parse_query({"q": {"query": "count", "condition": {"op": "lt", "value": 5}}})

@@ -147,7 +147,7 @@ if [ "$GPU" = 1 ]; then
         exec_rate="$($PY -c "import json; print(json.load(open('$sum'))['exec_rate'])" 2>/dev/null)"
         if [ "${exec_rate:-0}" != "0" ] && [ "${exec_rate:-0}" != "0.0" ]; then
           pass "model ran valid queries (exec_rate=$exec_rate, 3 questions)"
-        else warn "no valid query on 3 demo questions (exec_rate=${exec_rate:-?}); see $TMP/gpu"; fi
+        else warn "no valid query on 3 demo questions (exec_rate=${exec_rate:-?}); see logs/validate_gpu_${SLURM_JOB_ID:-local}"; fi
         cp -r "$TMP/gpu" "logs/validate_gpu_${SLURM_JOB_ID:-local}" 2>/dev/null \
           && echo "  traces copied to logs/validate_gpu_${SLURM_JOB_ID:-local}"
       fi

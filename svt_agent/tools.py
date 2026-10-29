@@ -22,6 +22,10 @@ from .svt import SVT
 def _schema(model) -> dict:
     s = model.model_json_schema()
     s.pop("title", None)
+    # A bare oneOf/$ref has no "type", so XML-style tool parsers keep the value as a string.
+    for p in s.get("properties", {}).values():
+        if "type" not in p and ("oneOf" in p or "$ref" in p or "anyOf" in p):
+            p["type"] = "object"
     return s
 
 

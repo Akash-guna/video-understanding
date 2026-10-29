@@ -6,10 +6,11 @@
 #   cat logs/serve_<jobid>.out        # shows node and port
 #   ssh -N -L 8000:<node>:<port> <login-node>    # then --base-url http://localhost:8000/v1
 #
-# Partition / gres names are cluster-specific: replace the two lines marked EDIT.
+# Partition, gres and account are set for our cluster; change them if yours differ.
 #SBATCH --job-name=svt-serve
-#SBATCH --gres=gpu:a100:1              # EDIT: your cluster's A100 40GB gres name
-#SBATCH --partition=c12m85-a100-1        # EDIT: partition with A100s
+#SBATCH --gres=gpu:a100:1
+#SBATCH --partition=c12m85-a100-1    # A100 40GB, gres gpu:a100:1
+#SBATCH --account=csci_ga_2271-2026fa
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=64G
 #SBATCH --time=04:00:00

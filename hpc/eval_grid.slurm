@@ -5,8 +5,9 @@
 #   for m in qwen35-4b qwen35-9b qwen38-27b-int4; do MODEL_KEY=$m sbatch hpc/eval_grid.slurm; done
 #
 #SBATCH --job-name=svt-grid
-#SBATCH --gres=gpu:a100:1              # EDIT: your cluster's A100 40GB gres name
-#SBATCH --partition=c12m85-a100-1        # EDIT: partition with A100s
+#SBATCH --gres=gpu:a100:1
+#SBATCH --partition=c12m85-a100-1    # A100 40GB, gres gpu:a100:1
+#SBATCH --account=csci_ga_2271-2026fa
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=64G
 #SBATCH --time=06:00:00

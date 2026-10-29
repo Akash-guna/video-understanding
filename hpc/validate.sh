@@ -3,22 +3,35 @@
 #
 #   bash hpc/validate.sh             # CPU checks: scripts, presets, vLLM flags, HF repos, agent with fake/oracle models
 #   bash hpc/validate.sh --offline   # same, skip the Hugging Face repo lookups
-#   bash hpc/validate.sh --gpu       # also a live smoke test: 4B server + 3 demo questions (run on a GPU node)
+#   bash hpc/validate.sh --container # run the Python checks inside the vLLM container (use this on the cluster)
+#   bash hpc/validate.sh --gpu       # also a live smoke test: 4B server + 3 demo questions (run on a GPU node;
+#                                    # implies --container)
 #
-# Python defaults to `python`; on the cluster run it inside the container:
-#   PY="apptainer exec -B /scratch/$USER $SIF python" bash hpc/validate.sh
+# Without --container, Python is `python` from PATH, or whatever PY is set to.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-OFFLINE=0; GPU=0
+OFFLINE=0; GPU=0; CONTAINER=0
 for a in "$@"; do
   case "$a" in
-    --offline) OFFLINE=1 ;;
-    --gpu)     GPU=1 ;;
+    --offline)   OFFLINE=1 ;;
+    --container) CONTAINER=1 ;;
+    --gpu)       GPU=1; CONTAINER=1 ;;
     *) echo "unknown option '$a'" >&2; exit 2 ;;
   esac
 done
+if [ "$CONTAINER" = 1 ]; then
+  # same container command and image the HPC scripts use
+  eval "$(source hpc/common.sh && echo "CT=$CT SIF=$SIF SCRATCH_DIR=$SCRATCH_DIR")"
+  if ! command -v "$CT" >/dev/null 2>&1; then
+    echo "neither apptainer nor singularity is on PATH; try 'module load apptainer' or run on a compute node" >&2
+    exit 2
+  fi
+  if [ ! -f "$SIF" ]; then echo "container image $SIF not found; run bash hpc/setup.sh first" >&2; exit 2; fi
+  PY="$CT exec -B $SCRATCH_DIR $SIF python"
+fi
 PY="${PY:-python}"
+echo "python: $PY"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 N_PASS=0; N_FAIL=0; N_WARN=0
 pass() { echo "  ok    $*"; N_PASS=$((N_PASS + 1)); }

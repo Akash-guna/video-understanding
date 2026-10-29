@@ -5,12 +5,21 @@
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
 
+if ! command -v "$CT" >/dev/null 2>&1; then
+  echo "neither apptainer nor singularity is on PATH; try 'module load apptainer' or run on a compute node" >&2
+  exit 1
+fi
 mkdir -p "$(dirname "$SIF")" "$HF_HOME" "$PROJ_DIR/logs"
 
 # 1) vLLM container (also has openai, pydantic, numpy, pillow, so the agent runs inside it too)
 if [ ! -f "$SIF" ]; then
-  echo "pulling $VLLM_IMAGE -> $SIF (several GB; put APPTAINER_CACHEDIR on scratch)"
+  echo "pulling $VLLM_IMAGE -> $SIF (several GB, unpacked on scratch; /tmp is too small)"
+  # Cache = downloaded layers, TMPDIR = where the image is unpacked during the build.
+  # Singularity reads the SINGULARITY_* names, Apptainer the APPTAINER_* ones.
   export APPTAINER_CACHEDIR="${APPTAINER_CACHEDIR:-$SCRATCH_DIR/.apptainer_cache}"
+  export APPTAINER_TMPDIR="${APPTAINER_TMPDIR:-$SCRATCH_DIR/.apptainer_tmp}"
+  export SINGULARITY_CACHEDIR="$APPTAINER_CACHEDIR" SINGULARITY_TMPDIR="$APPTAINER_TMPDIR"
+  mkdir -p "$APPTAINER_CACHEDIR" "$APPTAINER_TMPDIR"
   $CT pull "$SIF" "$VLLM_IMAGE"
 fi
 $CT exec "$SIF" python -c "import vllm, openai, pydantic; print('vllm', vllm.__version__)"

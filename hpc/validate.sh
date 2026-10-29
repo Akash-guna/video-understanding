@@ -28,7 +28,7 @@ if [ "$CONTAINER" = 1 ]; then
     exit 2
   fi
   if [ ! -f "$SIF" ]; then echo "container image $SIF not found; run bash hpc/setup.sh first" >&2; exit 2; fi
-  PY="$CT exec -B $SCRATCH_DIR $SIF python"
+  PY="$CT exec -B $SCRATCH_DIR $SIF python3"
 fi
 PY="${PY:-python}"
 echo "python: $PY"
@@ -133,7 +133,7 @@ if [ "$GPU" = 1 ]; then
     PORT=$((8000 + ${SLURM_JOB_ID:-$$} % 1000))
     if start_vllm "$KEY" "$PORT"; then
       pass "vLLM serves $KEY (TEXT_ONLY=$TEXT_ONLY)"
-      $CT exec -B "$SCRATCH_DIR" "$SIF" python -m svt_agent.eval_queries \
+      $CT exec -B "$SCRATCH_DIR" "$SIF" python3 -m svt_agent.eval_queries \
           --devset "$TMP/data/demo_devset.jsonl" --base-url "http://localhost:$PORT/v1" \
           --model svt-llm --prompt fewshot --thinking off --limit 3 --out "$TMP/gpu" >"$TMP/log" 2>&1
       sum="$(ls "$TMP"/gpu/*/summary.json 2>/dev/null | head -1)"

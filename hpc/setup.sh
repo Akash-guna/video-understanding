@@ -11,7 +11,8 @@ if ! command -v "$CT" >/dev/null 2>&1; then
 fi
 mkdir -p "$(dirname "$SIF")" "$HF_HOME" "$PROJ_DIR/logs"
 
-# 1) vLLM container (also has openai, pydantic, numpy, pillow, so the agent runs inside it too)
+# 1) vLLM container (also has openai, pydantic, numpy, pillow, so the agent runs inside it too).
+#    The image has python3 only, no `python`.
 if [ ! -f "$SIF" ]; then
   echo "pulling $VLLM_IMAGE -> $SIF (several GB, unpacked on scratch; /tmp is too small)"
   # Cache = downloaded layers, TMPDIR = where the image is unpacked during the build.
@@ -22,7 +23,7 @@ if [ ! -f "$SIF" ]; then
   mkdir -p "$APPTAINER_CACHEDIR" "$APPTAINER_TMPDIR"
   $CT pull "$SIF" "$VLLM_IMAGE"
 fi
-$CT exec "$SIF" python -c "import vllm, openai, pydantic; print('vllm', vllm.__version__)"
+$CT exec "$SIF" python3 -c "import vllm, openai, pydantic; print('vllm', vllm.__version__)"
 
 # 2) weights (compute nodes run with HF_HUB_OFFLINE=1, so download here)
 KEYS=("qwen35-4b" "qwen35-9b" "$@")
@@ -33,12 +34,12 @@ for key in "${KEYS[@]}"; do
   fi
   echo "downloading $HF_REPO"
   # Python API instead of the CLI: huggingface-cli is gone in huggingface_hub 2.x (now `hf`).
-  $CT exec -B "$SCRATCH_DIR" --env HF_HOME="$HF_HOME" "$SIF" python -c \
+  $CT exec -B "$SCRATCH_DIR" --env HF_HOME="$HF_HOME" "$SIF" python3 -c \
     "import sys; from huggingface_hub import snapshot_download; snapshot_download(sys.argv[1], ignore_patterns=['*.gguf'])" \
     "$HF_REPO" >/dev/null
 done
 
 # 3) demo data
 cd "$PROJ_DIR"
-$CT exec -B "$SCRATCH_DIR" "$SIF" python -m svt_agent.make_demo data
+$CT exec -B "$SCRATCH_DIR" "$SIF" python3 -m svt_agent.make_demo data
 echo "setup done"

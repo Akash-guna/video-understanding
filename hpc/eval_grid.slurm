@@ -29,7 +29,7 @@ trap 'kill $VLLM_PID 2>/dev/null || true' EXIT
 for p in $PROMPTS; do
   for t in $THINKING; do
     echo "=== $MODEL_KEY prompt=$p thinking=$t ==="
-    $CT exec -B "$SCRATCH_DIR" "$SIF" python -m svt_agent.eval_queries \
+    $CT exec -B "$SCRATCH_DIR" "$SIF" python3 -m svt_agent.eval_queries \
       --devset "$DEVSET" --base-url "http://localhost:$PORT/v1" --model svt-llm \
       --tag "$MODEL_KEY" --prompt "$p" --thinking "$t" --out results || echo "run failed: $p/$t"
   done

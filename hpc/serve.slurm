@@ -9,7 +9,7 @@
 # Partition / gres names are cluster-specific: replace the two lines marked EDIT.
 #SBATCH --job-name=svt-serve
 #SBATCH --gres=gpu:a100:1              # EDIT: your cluster's A100 40GB gres name
-#SBATCH --partition=REPLACE_ME         # EDIT: partition with A100s
+#SBATCH --partition=c12m85-a100-1        # EDIT: partition with A100s
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=64G
 #SBATCH --time=04:00:00

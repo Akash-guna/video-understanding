@@ -3,7 +3,8 @@
 # Sourced by setup.sh, serve.slurm and eval_grid.slurm.
 
 export SCRATCH_DIR="${SCRATCH_DIR:-/scratch/$USER}"
-export PROJ_DIR="${PROJ_DIR:-$SCRATCH_DIR/svt-agent}"          # where this repo lives
+# where this repo lives; defaults to wherever this file is, so the clone's folder name doesn't matter
+export PROJ_DIR="${PROJ_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 export HF_HOME="${HF_HOME:-$SCRATCH_DIR/hf}"                    # model weights cache
 export SIF="${SIF:-$SCRATCH_DIR/containers/vllm-openai.sif}"    # vLLM container image
 # Pin a vLLM release once you find one that serves Qwen3.8 on A100; "latest" is a moving target.

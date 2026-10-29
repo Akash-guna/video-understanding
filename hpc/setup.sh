@@ -23,8 +23,10 @@ for key in "${KEYS[@]}"; do
     echo "skip $key: set its repo in hpc/common.sh first"; continue
   fi
   echo "downloading $HF_REPO"
-  $CT exec -B "$SCRATCH_DIR" --env HF_HOME="$HF_HOME" "$SIF" \
-    huggingface-cli download "$HF_REPO" --exclude "*.gguf" >/dev/null
+  # Python API instead of the CLI: huggingface-cli is gone in huggingface_hub 2.x (now `hf`).
+  $CT exec -B "$SCRATCH_DIR" --env HF_HOME="$HF_HOME" "$SIF" python -c \
+    "import sys; from huggingface_hub import snapshot_download; snapshot_download(sys.argv[1], ignore_patterns=['*.gguf'])" \
+    "$HF_REPO" >/dev/null
 done
 
 # 3) demo data

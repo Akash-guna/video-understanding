@@ -57,7 +57,7 @@ python -m pytest -q tests
    MODEL_KEY=qwen35-4b sbatch hpc/serve.slurm
    # then, from another shell on that node (srun --jobid=<id> --pty bash):
    source hpc/common.sh
-   apptainer exec -B /scratch/$USER $SIF python -m svt_agent.run --svt data/demo.svt.jsonl \
+   apptainer exec -B /scratch/$USER $SIF python3 -m svt_agent.run --svt data/demo.svt.jsonl \
        --question "When does the ball start rolling?" --base-url http://localhost:<port>/v1 --model svt-llm \
        --no-verify
    ```

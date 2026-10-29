@@ -1,0 +1,167 @@
+# HPC setup and test runbook
+
+Every step to go from nothing to a tested planner server on the NYU cluster, in order.
+The steps that need a GPU come last. Everything before them runs on CPU.
+
+| Setting | Value |
+|---|---|
+| Partition | `c12m85-a100-1` (1× A100 40 GB, 12 CPUs, 85 GB RAM per node) |
+| GPU (gres) | `gpu:a100:1` |
+| Account | `csci_ga_2271-2026fa` |
+| Container tool | `singularity` (SingularityCE 4.5; `apptainer` is not installed) |
+| Scratch layout | repo, image, model weights and build temp all under `/scratch/$USER` |
+
+These are already set in `serve.slurm`, `eval_grid.slurm` and `smoke.slurm`. If your values
+differ, edit the `#SBATCH` lines, then check them with `sbatch --test-only` (step 6).
+
+## 1. Find your Slurm account (once)
+
+```bash
+sacctmgr show assoc user=$USER format=account%30,partition%20
+sacctmgr show user $USER format=user,defaultaccount%30
+```
+
+## 2. GitHub access from the cluster (once)
+
+The repo is private. Use an SSH key over port 443, because cluster nodes may block port 22.
+
+```bash
+ssh-keygen -t ed25519 -C "$USER@nyu-hpc" -f ~/.ssh/id_ed25519_github
+cat >> ~/.ssh/config <<'EOF'
+Host github.com
+  HostName ssh.github.com
+  Port 443
+  User git
+  IdentityFile ~/.ssh/id_ed25519_github
+EOF
+chmod 600 ~/.ssh/config
+cat ~/.ssh/id_ed25519_github.pub      # add at GitHub → Settings → SSH and GPG keys
+ssh -T git@github.com                 # expect "Hi <user>! You've successfully authenticated"
+```
+
+## 3. Clone
+
+```bash
+cd /scratch/$USER
+git clone -b agent git@github.com:Akash-guna/video-understanding.git
+cd video-understanding
+mkdir -p logs
+```
+
+The folder name doesn't matter. The scripts find the repo from their own location.
+
+## 4. Setup: container, model weights, demo data
+
+Run this on a node with internet access. It takes about **1–1.5 hours** the first time, almost
+all of it building the container image. If you're inside a job, make sure it has at least
+2 hours left (`squeue -u $USER -o "%.10i %.10L"`).
+
+```bash
+curl -sI https://huggingface.co | head -1      # expect HTTP/2 200
+bash hpc/setup.sh                              # ends with "setup done"
+```
+
+What it does:
+1. **Pulls `vllm/vllm-openai` into `/scratch/$USER/containers/vllm-openai.sif`** (about 9 GB of
+   layers). The image is unpacked in `/scratch/$USER/.apptainer_tmp`, not `/tmp`, which is too
+   small. The output goes quiet for long stretches. The `xattr` / `EPERM` warnings are harmless.
+2. **Prints `vllm X.Y.Z`.** Pin that version in `hpc/common.sh` (`VLLM_IMAGE=...:vX.Y.Z`) so
+   later pulls give the same result.
+3. **Downloads Qwen3.5-4B and 9B** (about 30 GB) into `/scratch/$USER/hf`. GPU jobs run with
+   `HF_HUB_OFFLINE=1`, so they need the weights already downloaded.
+4. **Writes the demo data** to `data/`.
+
+For the larger models: `bash hpc/setup.sh qwen38-27b-int4 qwen36-35b-a3b-int4`.
+
+### Checking that the image build is still running
+
+Run these in a second shell on the same node (`ssh <node>`):
+
+```bash
+ps -u $USER -o pid,etime,%cpu,args | grep -v grep | grep -iE "singularity|squash"
+grep wchar /proc/<pid>/io; sleep 30; grep wchar /proc/<pid>/io   # must increase
+```
+
+If `wchar` increases, it's progressing. On scratch, 3 MB/s is normal. If it stays exactly the
+same for about 10 minutes, the build is stuck. The packing step (`mksquashfs`) shows high CPU
+and little output.
+
+### Downloading the weights while the image builds (optional)
+
+Any Python with `huggingface_hub` can fill the same cache. `setup.sh` then skips those models.
+
+```bash
+python3 -m venv ~/venvs/svt && source ~/venvs/svt/bin/activate
+pip install -q huggingface_hub
+export HF_HOME=/scratch/$USER/hf
+for r in Qwen/Qwen3.5-4B Qwen/Qwen3.5-9B; do
+  python -c "import sys; from huggingface_hub import snapshot_download; snapshot_download(sys.argv[1], ignore_patterns=['*.gguf'])" "$r"
+done
+```
+
+Don't start a second `setup.sh` while one is pulling. It would start a second build.
+
+## 5. CPU checks (no GPU)
+
+```bash
+bash hpc/validate.sh --container               # expect: passed 22, failed 0, warnings 0
+```
+
+This checks script syntax, model presets and their tool-call parsers, and the vLLM flags (dry
+run: text-only vs. image input). It also checks the Hugging Face repos exist, and runs the agent
+with fake and oracle models plus pytest, all inside the container.
+
+## 6. Check Slurm accepts the jobs (free, nothing runs)
+
+```bash
+sbatch --test-only hpc/smoke.slurm
+sbatch --test-only hpc/serve.slurm
+sbatch --test-only hpc/eval_grid.slurm
+```
+
+Each prints `Job <id> to start at ...`. An error here means the partition, account or gres is wrong.
+
+## 7. GPU smoke test (4B model, 3 questions, 45-minute cap)
+
+As a batch job:
+
+```bash
+sbatch hpc/smoke.slurm
+squeue -u $USER                                 # PD = waiting, R = running
+tail -f logs/smoke_<id>.out
+```
+
+Or interactively:
+
+```bash
+srun --account=csci_ga_2271-2026fa --partition=c12m85-a100-1 --gres=gpu:a100:1 \
+     --cpus-per-task=12 --mem=64G --time=00:45:00 --pty bash
+bash hpc/validate.sh --gpu
+exit
+```
+
+It passes if you see `vLLM serves qwen35-4b`, `tool calls parsed` and `model ran valid queries`.
+The server log is in `logs/vllm_qwen35-4b_<id>.log` and the traces in `logs/validate_gpu_<id>/`.
+
+## 8. Next runs
+
+Keep these small. A full grid runs 6 configurations per model.
+
+```bash
+MODEL_KEY=qwen35-4b PROMPTS=fewshot THINKING=off sbatch --time=00:45:00 hpc/eval_grid.slurm
+MODEL_KEY=qwen35-9b sbatch hpc/serve.slurm      # interactive server; node and port in logs/serve_<id>.out
+```
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `no space left on device` while pulling | Image unpacked in `/tmp` | Fixed in `setup.sh` (temp on scratch). Remove `/tmp/build-temp-*`, rerun |
+| `apptainer: command not found` | Only `singularity` installed | Scripts fall back to `singularity`. Use `validate.sh --container` rather than a hand-written `PY=` |
+| `"python": executable file not found` | The image has `python3` only | Fixed. Scripts call `python3` inside the container |
+| `huggingface-cli: command not found` | Removed in huggingface_hub 2.x | Fixed. `setup.sh` uses `snapshot_download` |
+| `setup.sh` skips the pull but the image is broken | Half-written `.sif` from a killed pull | `rm -f /scratch/$USER/containers/vllm-openai.sif`, rerun |
+| Scratch filling up | `build-temp-*` left by killed pulls | When no pull is running: `rm -rf /scratch/$USER/.apptainer_tmp/*` |
+| vLLM rejects `--language-model-only` | vLLM version too old | `TEXT_ONLY=0 sbatch hpc/smoke.slurm` (serves with image input, more memory) |
+| `tool calls not parsed` | Wrong `--tool-call-parser` for the model | Check the preset in `hpc/common.sh` against the model card |
+| `Invalid account or account/partition combination` | Wrong `--account` | Step 1, then edit the `#SBATCH --account` lines |

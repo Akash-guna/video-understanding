@@ -1,6 +1,14 @@
-__pycache__/
-.pytest_cache/
-.DS_Store
+# Downloaded datasets and generated experiment artifacts
 /data/
+/experiments/*/outputs/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Local outputs
+.DS_Store
 logs/
 results/

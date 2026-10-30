@@ -1,0 +1,5 @@
+# Use Python 3.10 or 3.11. Install PyTorch for the target machine first, then
+# install the OpenMMLab stack as documented in this experiment's README.
+opencv-python>=4.8,<6
+rtmlib>=0.0.16,<0.1
+onnxruntime>=1.17,<2

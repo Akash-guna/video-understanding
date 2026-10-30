@@ -1,0 +1,5 @@
+opencv-python>=4.8,<6
+ultralytics>=8.3,<9
+# YOLO-World's text encoder. Installing it explicitly avoids Ultralytics'
+# first-run auto-install and restart request.
+clip @ git+https://github.com/ultralytics/CLIP.git@7ffa84b3bfa40c42ecc1c77147a855e69cb2dd40

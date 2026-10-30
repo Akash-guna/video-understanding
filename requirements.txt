@@ -1,0 +1,10 @@
+# Agent side (also present inside the vllm/vllm-openai container)
+openai>=1.40
+pydantic>=2.6
+numpy>=1.26
+pillow>=10
+# Real video frames: one of these
+# opencv-python-headless
+# av
+# Tests
+pytest

@@ -6,3 +6,9 @@
 __pycache__/
 *.py[cod]
 .venv/
+.pytest_cache/
+
+# Local outputs
+.DS_Store
+logs/
+results/

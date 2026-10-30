@@ -1,0 +1,88 @@
+"""Ask one question about one video, end to end (planner + visual verifier).
+
+  # against vLLM (planner and verifier can be the same server/model)
+  python -m svt_agent.run --svt data/demo.svt.jsonl \
+      --question "How many times does the person touch the door?" \
+      --base-url http://localhost:8000/v1 --model qwen38-27b
+
+  # dry run with a scripted fake model (no GPU)
+  python -m svt_agent.run --svt data/demo.svt.jsonl --question "..." --model fake
+"""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+from .agent import run_agent
+from .frames import frame_source_for
+from .llm import OpenAIChat, Reply, ScriptedChat, ToolCall
+from .svt import SVT
+
+
+def fake_models():
+    """A scripted planner that asks the touch-count question, and a verifier that says yes."""
+    q = {"q": {"query": "count", "condition": {"op": "lt", "value": 5, "signal": {
+        "op": "distance", "a": {"entity": "person_1", "part": "right_wrist"},
+        "b": {"entity": "door_1"}}}}}
+
+    def planner(msgs, tools):
+        n_tool = sum(m["role"] == "tool" for m in msgs)
+        if n_tool == 0:
+            return Reply(None, [ToolCall("c1", "list_entities", "{}")])
+        if n_tool == 1:
+            return Reply(None, [ToolCall("c2", "query_svt", json.dumps(q))])
+        if n_tool == 2:
+            return Reply(None, [ToolCall("c3", "verify", json.dumps(
+                {"result_id": "r1", "question": "Is the person's hand touching the door?"}))])
+        v = json.loads(msgs[-1]["content"])["verdicts"]
+        kept = [x["clip_s"] for x in v if x["verdict"] == "yes"]
+        return Reply(f"{len(kept)} times, at " + ", ".join(f"{a}-{b} s" for a, b in kept) + ".")
+
+    verifier = ScriptedChat(lambda m, t: Reply('{"verdict": "yes", "reason": "hand on the door"}'),
+                            model="fake-verifier")
+    return ScriptedChat(planner, model="fake-planner"), verifier
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--svt", required=True)
+    ap.add_argument("--question", required=True)
+    ap.add_argument("--base-url", default="http://localhost:8000/v1")
+    ap.add_argument("--model", required=True, help="served model name, or 'fake'")
+    ap.add_argument("--verifier-base-url", default=None, help="defaults to --base-url")
+    ap.add_argument("--verifier-model", default=None, help="defaults to --model")
+    ap.add_argument("--thinking", default="off", choices=["off", "low", "medium", "xhigh"])
+    ap.add_argument("--prompt", default="fewshot", choices=["zero", "fewshot"])
+    ap.add_argument("--no-verify", action="store_true")
+    ap.add_argument("--frames-per-clip", type=int, default=4)
+    ap.add_argument("--crop-side", type=int, default=448)
+    ap.add_argument("--max-steps", type=int, default=8)
+    ap.add_argument("--trace", default=None, help="write the full trace JSON here")
+    a = ap.parse_args(argv)
+
+    svt = SVT.load(a.svt)
+    if a.model == "fake":
+        planner, verifier = fake_models()
+    else:
+        think = a.thinking != "off"
+        planner = OpenAIChat(a.base_url, a.model, thinking=think,
+                             reasoning_effort=a.thinking if think else None)
+        verifier = OpenAIChat(a.verifier_base_url or a.base_url, a.verifier_model or a.model,
+                              thinking=False, max_tokens=256)
+    res = run_agent(a.question, svt, planner, verifier=verifier, frames=frame_source_for(svt),
+                    prompt_variant=a.prompt, verify=not a.no_verify, max_steps=a.max_steps,
+                    frames_per_clip=a.frames_per_clip, crop_side=a.crop_side)
+    print("ANSWER:", res.answer)
+    print("STOP:", res.stop_reason, "| steps:", res.steps)
+    for q in res.queries:
+        print("QUERY:", json.dumps(q.get("parsed") or q["args"]), "| ok" if q["ok"] else f"| {q.get('error')}")
+    for v in res.verifications:
+        print("VERIFY:", json.dumps(v["verdicts"]))
+    print("COST:", json.dumps(res.cost["summary"]))
+    if a.trace:
+        Path(a.trace).write_text(json.dumps(res.to_json(with_messages=True), indent=1))
+
+
+if __name__ == "__main__":
+    main()

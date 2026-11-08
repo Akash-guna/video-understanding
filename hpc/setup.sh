@@ -25,6 +25,14 @@ if [ ! -f "$SIF" ]; then
 fi
 $CT exec "$SIF" python3 -c "import vllm, openai, pydantic; print('vllm', vllm.__version__)"
 
+# Video-only agent support. Install the declared decoder persistently in the user's home;
+# --no-deps avoids changing the container's NumPy/PyTorch stack.
+if ! $CT exec "$SIF" python3 -c "import av" >/dev/null 2>&1; then
+  echo "installing PyAV for direct video inspection"
+  $CT exec "$SIF" python3 -m pip install --user --no-deps "av>=14"
+fi
+$CT exec "$SIF" python3 -c "import av; print('PyAV', av.__version__)"
+
 # 2) weights (compute nodes run with HF_HUB_OFFLINE=1, so download here)
 KEYS=("qwen35-4b" "qwen35-9b" "$@")
 for key in "${KEYS[@]}"; do

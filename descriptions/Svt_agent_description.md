@@ -1,15 +1,17 @@
-# svt-agent: prototype planner + verifier over a spatio-visual trace
+# svt-agent: video agent with optional spatio-visual retrieval
 
-An LLM agent answers questions about a video by querying its SVT (tracked boxes and pose
-keypoints) through Python tools, then checks the candidate clips with a vision model on
-cropped frames. Everything talks to vLLM's OpenAI-compatible API, sized for **one A100 40 GB**.
+An LLM agent answers questions by inspecting video frames directly, optionally using an SVT
+(tracked boxes and pose keypoints) for efficient candidate retrieval. Everything talks to
+vLLM's OpenAI-compatible API, sized for **one A100 40 GB**.
 
 ```
-question ─► planner LLM ──tool calls──► list_entities / query_svt ──► SVT (NumPy)
-                 │                                │ intervals + boxes
-                 │◄────────── verify ◄── crops ◄──┘  (same vLLM server, image input)
+question ─► planner LLM ──► video inspection tools ──► source video
+                 │
+                 ├────────► list_entities / query_svt ──► optional SVT (NumPy)
+                 │                         │ intervals + boxes
+                 │◄──────── verify ◄───────┘
                  ▼
-          answer + cost log (tokens, images, calls, latency, tool errors)
+          answer + trace (tokens, images, calls, timestamps, latency, errors)
 ```
 
 ## What is here
@@ -19,8 +21,8 @@ question ─► planner LLM ──tool calls──► list_entities / query_svt 
 | `svt_agent/svt.py` | SVT data model and JSONL loader. **The format is a placeholder** for your real schema. |
 | `svt_agent/dsl.py` | Typed query language (Pydantic): signals → conditions → queries. |
 | `svt_agent/executor.py` | Runs DSL queries with NumPy; returns intervals or a moment. |
-| `svt_agent/tools.py` | The Python tools the model calls (`list_entities`, `query_svt`, `verify`), their OpenAI schemas, error handling. |
-| `svt_agent/frames.py` | Frame access (video via OpenCV/PyAV, or synthetic) and entity-centred cropping. |
+| `svt_agent/tools.py` | Dynamic video tools (`get_video_info`, `inspect_frames`, `inspect_interval`) and optional SVT tools (`list_entities`, `query_svt`, `verify`). |
+| `svt_agent/frames.py` | Video metadata, timestamp/frame access (OpenCV/PyAV), synthetic frames and entity-centred cropping. |
 | `svt_agent/llm.py` | vLLM client (thinking on/off, `reasoning_effort`), scripted fake model, cost log. |
 | `svt_agent/agent.py` | The planner loop. |
 | `svt_agent/prompts.py` | Planner prompt variants (`zero`, `fewshot`) and the verifier prompt. |
@@ -39,6 +41,29 @@ python -m svt_agent.run --svt data/demo.svt.jsonl \
 python -m svt_agent.eval_queries --devset data/demo_devset.jsonl --model oracle   # should score 1.0
 python -m pytest -q tests
 ```
+
+## Input modes
+
+The same agent supports three modes. At least one of `--video` or `--svt` is required.
+
+```bash
+# Video only: general coarse-to-fine frame inspection. Requires a vision-capable server.
+python -m svt_agent.run --video data/example.mp4 --question "What does the person pick up?" \
+    --base-url http://localhost:8000/v1 --model svt-llm
+
+# SVT only: geometry retrieval, including synthetic demo frames when no real video is linked.
+python -m svt_agent.run --svt data/demo.svt.jsonl --question "When does the ball move?" \
+    --base-url http://localhost:8000/v1 --model svt-llm
+
+# Hybrid: SVT candidate retrieval plus arbitrary video fallback/inspection.
+python -m svt_agent.run --video data/example.mp4 --svt data/example.svt.jsonl \
+    --question "What happens after the person reaches the door?" \
+    --base-url http://localhost:8000/v1 --model svt-llm
+```
+
+Video tools are `get_video_info`, `inspect_frames`, and `inspect_interval`. In hybrid mode the
+planner also receives `list_entities`, `query_svt`, and `verify`. `--no-verify` disables all
+visual tools and therefore cannot be used in video-only mode.
 
 ## Run on the HPC (A100 40 GB)
 

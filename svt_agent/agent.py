@@ -20,6 +20,7 @@ class AgentResult:
     stop_reason: str                  # "answered" | "max_steps" | "unparsed_tool_call"
     queries: list[dict]
     verifications: list[dict]
+    video_inspections: list[dict]
     cost: dict
     messages: list[dict] = field(default_factory=list)
 
@@ -30,18 +31,25 @@ class AgentResult:
         return d
 
 
-def run_agent(question: str, svt: SVT, planner, *, verifier=None, frames: FrameSource | None = None,
+def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
+              frames: FrameSource | None = None,
               prompt_variant: str = "fewshot", verify: bool = True, max_steps: int = 8,
               keep_reasoning: bool = True, frames_per_clip: int = 4,
               crop_side: int = 448) -> AgentResult:
     cost = CostLog()
     tb = ToolBox(svt, cost, frames=frames, verifier=verifier, enable_verify=verify,
                  frames_per_clip=frames_per_clip, crop_side=crop_side)
+    if svt is None and not tb.enable_video:
+        raise ValueError("agent needs an SVT or enabled video inspection tools")
     msgs: list[dict] = [
-        {"role": "system", "content": planner_system(prompt_variant, verify=tb.enable_verify)},
+        {"role": "system", "content": planner_system(
+            prompt_variant, verify=tb.enable_verify, has_svt=svt is not None,
+            has_video=tb.enable_video,
+        )},
         {"role": "user", "content": question},
     ]
     tools = tb.specs()
+    tool_names = [t["function"]["name"] for t in tools]
     answer, stop = None, "max_steps"
     step = 0
     for step in range(1, max_steps + 1):
@@ -51,8 +59,8 @@ def run_agent(question: str, svt: SVT, planner, *, verifier=None, frames: FrameS
         if not reply.tool_calls:
             text = reply.content or ""
             # The server's parser missed a tool call the model tried to make.
-            if re.search(r"<tool_call>|<function=|\"name\"\s*:\s*\"(query_svt|list_entities|verify)\"",
-                         text):
+            names = "|".join(re.escape(n) for n in tool_names)
+            if re.search(rf"<tool_call>|<function=|\"name\"\s*:\s*\"({names})\"", text):
                 cost.tool_errors.append({"kind": "unparsed_tool_call", "tool": None,
                                          "arguments": text[:500], "error": "no tool_calls parsed"})
                 stop = "unparsed_tool_call"
@@ -62,8 +70,11 @@ def run_agent(question: str, svt: SVT, planner, *, verifier=None, frames: FrameS
         for tc in reply.tool_calls:
             out = tb.call(tc.name, tc.arguments)
             msgs.append({"role": "tool", "tool_call_id": tc.id, "content": json.dumps(out)})
-    return AgentResult(question, answer, step, stop, tb.queries, tb.verifications,
-                       cost.to_json(), msgs)
+    return AgentResult(
+        question=question, answer=answer, steps=step, stop_reason=stop,
+        queries=tb.queries, verifications=tb.verifications,
+        video_inspections=tb.video_inspections, cost=cost.to_json(), messages=msgs,
+    )
 
 
 def _strip_images(msgs: list[dict]) -> list[dict]:

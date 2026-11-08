@@ -42,6 +42,16 @@ Geometry can be wrong (overlap in 2D is not contact in 3D), which is why candida
 checked visually.
 """
 
+VIDEO_REFERENCE = """\
+You can inspect the source video directly. Use get_video_info to learn its duration and frame
+rate. Use inspect_frames for exact timestamps and inspect_interval to sample a time range.
+Visual tools return observations from a vision model; they do not return SVT geometry.
+
+For an unfamiliar video, inspect a broad interval first, then narrow to the relevant moments.
+Do not claim visual details from timestamps you have not inspected. Keep each request focused and
+use no more frames than needed.
+"""
+
 RULES = """\
 How to work:
 1. Call list_entities first to learn the entity ids, classes and available parts.
@@ -55,6 +65,25 @@ VERIFY_ON = ("Before answering, call verify with the result_id of your final que
              "yes/no question for the image checker, e.g. \"Is the person's hand touching the door?\". "
              "Use its verdicts: drop candidates it rejects.")
 VERIFY_OFF = "Do not verify; answer from the query result."
+
+VIDEO_ONLY_RULES = """\
+How to work:
+1. Call get_video_info first.
+2. Inspect the video coarsely, then narrow to the relevant interval or timestamps.
+3. Base the answer only on returned visual observations.
+4. Finish with a short answer in plain text. Do not call a tool in your final message.
+"""
+
+HYBRID_RULES = """\
+How to work:
+1. Use list_entities and query_svt when geometry can efficiently retrieve candidate moments.
+2. Use direct video inspection when the SVT is missing, ambiguous, surprising, or insufficient
+   for the question. You may also inspect SVT-retrieved timestamps for visual detail.
+3. Before relying on a final SVT candidate, call verify when appropriate. If SVT retrieval fails,
+   broaden the query or search the video directly rather than declaring the answer unavailable.
+4. Finish with a short answer in plain text, giving relevant times in seconds. Do not call a tool
+   in your final message.
+"""
 
 FEWSHOT = [
     {"q": "How many times does the dog jump onto the sofa?",
@@ -76,12 +105,26 @@ FEWSHOT = [
 ]
 
 
-def planner_system(variant: str = "fewshot", verify: bool = True) -> str:
-    parts = [DSL_REFERENCE, RULES.format(verify_rule=VERIFY_ON if verify else VERIFY_OFF)]
+def planner_system(variant: str = "fewshot", verify: bool = True,
+                   has_svt: bool = True, has_video: bool = False) -> str:
+    if not has_svt and not has_video:
+        raise ValueError("planner needs at least one of SVT or video tools")
+    parts = []
+    if has_svt:
+        parts.append(DSL_REFERENCE)
+    if has_video:
+        parts.append(VIDEO_REFERENCE)
+    if has_svt and has_video:
+        parts.append(HYBRID_RULES if verify else RULES.format(verify_rule=VERIFY_OFF))
+    elif has_svt:
+        parts.append(RULES.format(verify_rule=VERIFY_ON if verify else VERIFY_OFF))
+    else:
+        parts.append(VIDEO_ONLY_RULES)
     if variant == "fewshot":
-        ex = "\n".join(f"Q: {e['q']}\nquery_svt arguments: {json.dumps({'q': e['a']})}"
-                       for e in FEWSHOT)
-        parts.append("Examples (different videos, illustrative entity ids):\n" + ex)
+        if has_svt:
+            ex = "\n".join(f"Q: {e['q']}\nquery_svt arguments: {json.dumps({'q': e['a']})}"
+                           for e in FEWSHOT)
+            parts.append("Examples (different videos, illustrative entity ids):\n" + ex)
     elif variant != "zero":
         raise ValueError(f"unknown prompt variant '{variant}'")
     return "\n\n".join(parts)
@@ -91,3 +134,10 @@ VERIFIER_SYSTEM = """\
 You check candidate moments in a video. You get a few cropped frames from one short clip,
 in time order, and one yes/no question. Look only at the images.
 Reply with JSON only: {"verdict": "yes" | "no" | "unclear", "reason": "<one short sentence>"}"""
+
+VIDEO_INSPECTOR_SYSTEM = """\
+You inspect sampled frames from a video. Follow the user's instruction using only the supplied
+frames and their timestamps. Be explicit when the evidence is ambiguous or an event could occur
+between sampled frames. Reply with JSON only:
+{"observation": "<concise visual finding>", "relevant_times_s": [<numbers>],
+ "confidence": <number from 0 to 1>}"""

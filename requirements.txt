@@ -3,8 +3,7 @@ openai>=1.40
 pydantic>=2.6
 numpy>=1.26
 pillow>=10
-# Real video frames: one of these
-# opencv-python-headless
-# av
+# Real video frames
+av>=14
 # Tests
 pytest

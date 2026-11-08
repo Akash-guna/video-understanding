@@ -131,7 +131,10 @@ def test_tool_specs_are_json_serializable(svt):
     from svt_agent.llm import CostLog
     from svt_agent.tools import ToolBox
     specs = ToolBox(svt, CostLog(), frames=SyntheticFrames(svt), verifier=object()).specs()
-    assert [s["function"]["name"] for s in specs] == ["list_entities", "query_svt", "verify"]
+    assert [s["function"]["name"] for s in specs] == [
+        "list_entities", "query_svt", "get_video_info", "inspect_frames",
+        "inspect_interval", "verify",
+    ]
     json.dumps(specs)
 
 

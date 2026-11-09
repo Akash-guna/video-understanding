@@ -16,7 +16,28 @@ import numpy as np
 from .svt import SVT
 
 
+@dataclass(frozen=True)
+class VideoInfo:
+    fps: float
+    width: int
+    height: int
+    n_frames: int
+
+    @property
+    def duration_s(self) -> float:
+        return self.n_frames / self.fps
+
+    def to_json(self) -> dict:
+        return {
+            "fps": round(self.fps, 3),
+            "frame_size": [self.width, self.height],
+            "frame_count": self.n_frames,
+            "duration_s": round(self.duration_s, 3),
+        }
+
+
 class FrameSource(Protocol):
+    def info(self) -> VideoInfo: ...
     def get(self, frame: int): ...  # -> PIL.Image.Image
 
 
@@ -25,7 +46,12 @@ class SyntheticFrames:
         from .demo_scene import render_frame
         self.svt, self._render = svt, render_frame
 
+    def info(self) -> VideoInfo:
+        return VideoInfo(self.svt.fps, self.svt.width, self.svt.height, self.svt.n_frames)
+
     def get(self, frame: int):
+        if not 0 <= frame < self.svt.n_frames:
+            raise IndexError(f"frame {frame} outside 0..{self.svt.n_frames - 1}")
         return self._render(self.svt, frame)
 
 
@@ -38,11 +64,49 @@ class VideoFrames:
             import cv2  # noqa: F401
             self._backend = "cv2"
         except ImportError:
-            import av  # noqa: F401
-            self._backend = "av"
+            try:
+                import av  # noqa: F401
+                self._backend = "av"
+            except ImportError as e:
+                raise ImportError(
+                    "real video inspection requires OpenCV or PyAV; install `av>=14`"
+                ) from e
+        self._info = self._probe()
+
+    def _probe(self) -> VideoInfo:
+        if self._backend == "cv2":
+            import cv2
+            cap = cv2.VideoCapture(self.path)
+            if not cap.isOpened():
+                raise ValueError(f"cannot open video '{self.path}'")
+            fps = float(cap.get(cv2.CAP_PROP_FPS))
+            width = int(round(cap.get(cv2.CAP_PROP_FRAME_WIDTH)))
+            height = int(round(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
+            n_frames = int(round(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
+            cap.release()
+        else:
+            import av
+            with av.open(self.path) as container:
+                stream = container.streams.video[0]
+                fps = float(stream.average_rate or stream.base_rate or 0)
+                width, height = int(stream.width), int(stream.height)
+                n_frames = int(stream.frames or 0)
+                if not n_frames and stream.duration is not None and stream.time_base is not None:
+                    n_frames = int(round(float(stream.duration * stream.time_base) * fps))
+        if fps <= 0 or width <= 0 or height <= 0 or n_frames <= 0:
+            raise ValueError(
+                f"invalid video metadata for '{self.path}': "
+                f"fps={fps}, size={width}x{height}, frames={n_frames}"
+            )
+        return VideoInfo(fps, width, height, n_frames)
+
+    def info(self) -> VideoInfo:
+        return self._info
 
     def get(self, frame: int):
         from PIL import Image
+        if not 0 <= frame < self._info.n_frames:
+            raise IndexError(f"frame {frame} outside 0..{self._info.n_frames - 1}")
         if self._backend == "cv2":
             import cv2
             cap = cv2.VideoCapture(self.path)
@@ -62,6 +126,20 @@ class VideoFrames:
 
 def frame_source_for(svt: SVT) -> FrameSource:
     return VideoFrames(svt.video) if svt.video else SyntheticFrames(svt)
+
+
+def frames_at_times(frames: FrameSource, timestamps_s: list[float]) -> list["Crop"]:
+    """Read full frames at timestamps, preserving the requested temporal order."""
+    info = frames.info()
+    out = []
+    for t in timestamps_s:
+        if not 0 <= t < info.duration_s:
+            raise ValueError(
+                f"timestamp {t} outside video duration 0..{info.duration_s:.3f} seconds"
+            )
+        frame = min(int(round(t * info.fps)), info.n_frames - 1)
+        out.append(Crop(frame, round(frame / info.fps, 3), frames.get(frame)))
+    return out
 
 
 @dataclass

@@ -98,7 +98,7 @@ fi
 
 # ---- 5. agent on CPU (fake and oracle models) --------------------------------
 echo "== agent (CPU, no model server)"
-if ! $PY -c "import pydantic, numpy, openai, PIL" 2>"$TMP/err"; then
+if ! $PY -c "import pydantic, numpy, openai, PIL, av" 2>"$TMP/err"; then
   fail "python deps missing ($(tail -1 "$TMP/err")); run: $PY -m pip install -r requirements.txt"
 else
   if $PY -m svt_agent.make_demo "$TMP/data" >"$TMP/log" 2>&1; then pass "demo data written"

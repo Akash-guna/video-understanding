@@ -69,7 +69,8 @@ What it does:
    later pulls give the same result.
 3. **Downloads Qwen3.5-4B and 9B** (about 30 GB) into `/scratch/$USER/hf`. GPU jobs run with
    `HF_HUB_OFFLINE=1`, so they need the weights already downloaded.
-4. **Writes the demo data** to `data/`.
+4. **Installs PyAV** in the persistent user environment when the container lacks a video decoder.
+5. **Writes the demo data** to `data/`.
 
 For the larger models: `bash hpc/setup.sh qwen38-27b-int4 qwen36-35b-a3b-int4`.
 
@@ -150,6 +151,20 @@ Keep these small. A full grid runs 6 configurations per model.
 ```bash
 MODEL_KEY=qwen35-4b PROMPTS=fewshot THINKING=off sbatch --time=00:45:00 hpc/eval_grid.slurm
 MODEL_KEY=qwen35-9b sbatch hpc/serve.slurm      # interactive server; node and port in logs/serve_<id>.out
+```
+
+For direct video inspection, serve the multimodal model instead of the default text-only planner:
+
+```bash
+export TEXT_ONLY=0
+source hpc/common.sh
+start_vllm qwen35-4b 8000
+
+$CT exec --nv -B "$SCRATCH_DIR" "$SIF" python3 -m svt_agent.run \
+  --video data/example.mp4 \
+  --question "What does the person pick up?" \
+  --base-url http://localhost:8000/v1 --model svt-llm \
+  --trace results/video_only_trace.json
 ```
 
 ## Troubleshooting

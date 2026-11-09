@@ -1,6 +1,10 @@
-"""Ask one question about one video, end to end (planner + visual verifier).
+"""Ask one question about one video, with optional SVT retrieval.
 
-  # against vLLM (planner and verifier can be the same server/model)
+  # video only (the served model must accept images)
+  python -m svt_agent.run --video data/example.mp4 --question "What happens?" \
+      --base-url http://localhost:8000/v1 --model svt-llm
+
+  # hybrid SVT + video (planner and verifier can be the same server/model)
   python -m svt_agent.run --svt data/demo.svt.jsonl \
       --question "How many times does the person touch the door?" \
       --base-url http://localhost:8000/v1 --model qwen38-27b
@@ -15,7 +19,7 @@ import json
 from pathlib import Path
 
 from .agent import run_agent
-from .frames import frame_source_for
+from .frames import VideoFrames, frame_source_for
 from .llm import OpenAIChat, Reply, ScriptedChat, ToolCall
 from .svt import SVT
 
@@ -46,7 +50,8 @@ def fake_models():
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--svt", required=True)
+    ap.add_argument("--svt", default=None, help="optional SVT JSONL path")
+    ap.add_argument("--video", default=None, help="optional source video path")
     ap.add_argument("--question", required=True)
     ap.add_argument("--base-url", default="http://localhost:8000/v1")
     ap.add_argument("--model", required=True, help="served model name, or 'fake'")
@@ -54,15 +59,25 @@ def main(argv=None):
     ap.add_argument("--verifier-model", default=None, help="defaults to --model")
     ap.add_argument("--thinking", default="off", choices=["off", "low", "medium", "xhigh"])
     ap.add_argument("--prompt", default="fewshot", choices=["zero", "fewshot"])
-    ap.add_argument("--no-verify", action="store_true")
+    ap.add_argument("--no-verify", action="store_true",
+                    help="disable all visual tools; requires --svt")
     ap.add_argument("--frames-per-clip", type=int, default=4)
     ap.add_argument("--crop-side", type=int, default=448)
     ap.add_argument("--max-steps", type=int, default=8)
     ap.add_argument("--trace", default=None, help="write the full trace JSON here")
     a = ap.parse_args(argv)
 
-    svt = SVT.load(a.svt)
+    if not a.svt and not a.video:
+        ap.error("provide at least one of --video or --svt")
+    if not a.svt and a.no_verify:
+        ap.error("video-only mode needs visual tools; remove --no-verify")
+
+    svt = SVT.load(a.svt) if a.svt else None
+    video_path = a.video or (svt.video if svt is not None else None)
+    frames = VideoFrames(video_path) if video_path else frame_source_for(svt) if svt else None
     if a.model == "fake":
+        if svt is None:
+            ap.error("the built-in fake model exercises SVT tools and requires --svt")
         planner, verifier = fake_models()
     else:
         think = a.thinking != "off"
@@ -70,7 +85,7 @@ def main(argv=None):
                              reasoning_effort=a.thinking if think else None)
         verifier = OpenAIChat(a.verifier_base_url or a.base_url, a.verifier_model or a.model,
                               thinking=False, max_tokens=256)
-    res = run_agent(a.question, svt, planner, verifier=verifier, frames=frame_source_for(svt),
+    res = run_agent(a.question, svt, planner, verifier=verifier, frames=frames,
                     prompt_variant=a.prompt, verify=not a.no_verify, max_steps=a.max_steps,
                     frames_per_clip=a.frames_per_clip, crop_side=a.crop_side)
     print("ANSWER:", res.answer)
@@ -79,9 +94,13 @@ def main(argv=None):
         print("QUERY:", json.dumps(q.get("parsed") or q["args"]), "| ok" if q["ok"] else f"| {q.get('error')}")
     for v in res.verifications:
         print("VERIFY:", json.dumps(v["verdicts"]))
+    for inspection in res.video_inspections:
+        print("INSPECT:", json.dumps(inspection))
     print("COST:", json.dumps(res.cost["summary"]))
     if a.trace:
-        Path(a.trace).write_text(json.dumps(res.to_json(with_messages=True), indent=1))
+        trace = Path(a.trace)
+        trace.parent.mkdir(parents=True, exist_ok=True)
+        trace.write_text(json.dumps(res.to_json(with_messages=True), indent=1))
 
 
 if __name__ == "__main__":

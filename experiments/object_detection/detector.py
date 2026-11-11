@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 import math
 from pathlib import Path
@@ -162,6 +163,7 @@ def _video_frame_records(
     iou_threshold: float,
     device: str | None,
     max_frames: int | None,
+    progress_callback: Callable[[], None] | None = None,
 ) -> Iterator[dict[str, object]]:
     cv2 = _require_opencv()
     capture = cv2.VideoCapture(str(video_path))
@@ -188,6 +190,8 @@ def _video_frame_records(
                 if result is not None
                 else [],
             }
+            if progress_callback is not None:
+                progress_callback()
             frame_number += 1
     finally:
         capture.release()
@@ -203,6 +207,8 @@ def detect_objects(
     confidence_threshold: float = 0.2,
     iou_threshold: float = 0.5,
     max_frames: int | None = None,
+    progress_callback: Callable[[], None] | None = None,
+    detector: Any | None = None,
 ) -> list[dict[str, object]]:
     """Detect AGQA-normalized objects in every decoded video frame.
 
@@ -224,7 +230,7 @@ def detect_objects(
         model_key, model_name=model_name, model_link=model_link
     )
     metadata = read_video_metadata(path)
-    detector = _make_detector(model)
+    detector = detector or _make_detector(model)
     return list(
         _video_frame_records(
             path,
@@ -235,8 +241,23 @@ def detect_objects(
             iou_threshold=iou_threshold,
             device=device,
             max_frames=max_frames,
+            progress_callback=progress_callback,
         )
     )
+
+
+def load_object_detector(
+    model_key: str = DEFAULT_MODEL_KEY,
+    *,
+    model_name: str | None = None,
+    model_link: str | Path | None = None,
+) -> Any:
+    """Load and configure a reusable detector for processing many videos."""
+
+    model = get_model_spec(
+        model_key, model_name=model_name, model_link=model_link
+    )
+    return _make_detector(model)
 
 
 def make_detection_document(

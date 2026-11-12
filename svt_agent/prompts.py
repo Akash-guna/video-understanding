@@ -42,6 +42,39 @@ Geometry can be wrong (overlap in 2D is not contact in 3D), which is why candida
 checked visually.
 """
 
+CLASS_DSL_REFERENCE = """\
+You answer questions about a video by querying its trackerless spatio-visual trace (SVT):
+per-frame object boxes grouped by class and body keypoints for detected people. There is no
+identity linking a detection in one frame to a detection in another frame.
+
+Use exact class names returned by list_entities as REF.entity, for example
+{"entity":"person"}, {"entity":"chair"}, or
+{"entity":"person","part":"right_wrist"}.
+
+Query language (the JSON you pass to query_svt):
+
+Signals (one number per frame):
+  {"op":"distance","a":REF,"b":REF}          minimum distance across every matching pair
+  {"op":"iou","a":REF,"b":REF}               maximum overlap across every matching pair
+  {"op":"in_region","a":REF,"region":[x1,y1,x2,y2]}   1 if any instance is inside
+
+Conditions:
+  {"op":"lt"|"gt","signal":SIGNAL,"value":NUMBER}
+  {"op":"and"|"or","args":[COND, COND, ...]}   {"op":"not","arg":COND}
+  {"op":"present","a":REF}                    true if any matching detection is present
+
+Queries:
+  {"query":"when", "condition":COND}           matching time intervals
+  {"query":"count","condition":COND}           number of separated intervals
+  {"query":"first","condition":COND}           first interval
+  {"query":"argmin"|"argmax","signal":SIGNAL}  smallest/largest moment
+
+Optional: "window_s":[start,end], "min_duration_s", and "merge_gap_s".
+Coordinates and distance thresholds are pixels; times are seconds. Speed is unavailable because
+frame-local detections have no persistent identity. Geometry retrieves candidates rather than
+proving semantic actions, so inspect or verify candidate moments visually.
+"""
+
 VIDEO_REFERENCE = """\
 You can inspect the source video directly. Use get_video_info to learn its duration and frame
 rate. Use inspect_frames for exact timestamps and inspect_interval to sample a time range.
@@ -54,7 +87,7 @@ use no more frames than needed.
 
 RULES = """\
 How to work:
-1. Call list_entities first to learn the entity ids, classes and available parts.
+1. Call list_entities first to learn the available selectors, classes and body parts.
 2. Translate the question into one query_svt call. Answer only from query results.
 3. If a result is empty or surprising, fix the query (entity, part, threshold) and retry.
 4. {verify_rule}
@@ -106,12 +139,13 @@ FEWSHOT = [
 
 
 def planner_system(variant: str = "fewshot", verify: bool = True,
-                   has_svt: bool = True, has_video: bool = False) -> str:
+                   has_svt: bool = True, has_video: bool = False,
+                   svt_mode: str = "tracked") -> str:
     if not has_svt and not has_video:
         raise ValueError("planner needs at least one of SVT or video tools")
     parts = []
     if has_svt:
-        parts.append(DSL_REFERENCE)
+        parts.append(CLASS_DSL_REFERENCE if svt_mode == "class" else DSL_REFERENCE)
     if has_video:
         parts.append(VIDEO_REFERENCE)
     if has_svt and has_video:
@@ -122,8 +156,20 @@ def planner_system(variant: str = "fewshot", verify: bool = True,
         parts.append(VIDEO_ONLY_RULES)
     if variant == "fewshot":
         if has_svt:
+            examples = FEWSHOT
+            if svt_mode == "class":
+                examples = [
+                    {"q": "When is a person's right hand closest to a laptop?", "a": {
+                        "query": "argmin", "signal": {"op": "distance",
+                            "a": {"entity": "person", "part": "right_wrist"},
+                            "b": {"entity": "laptop"}}}},
+                    {"q": "When does any person overlap a chair?", "a": {
+                        "query": "when", "condition": {"op": "gt", "value": 0.1,
+                            "signal": {"op": "iou", "a": {"entity": "person"},
+                                       "b": {"entity": "chair"}}}}},
+                ]
             ex = "\n".join(f"Q: {e['q']}\nquery_svt arguments: {json.dumps({'q': e['a']})}"
-                           for e in FEWSHOT)
+                           for e in examples)
             parts.append("Examples (different videos, illustrative entity ids):\n" + ex)
     elif variant != "zero":
         raise ValueError(f"unknown prompt variant '{variant}'")

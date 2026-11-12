@@ -1,41 +1,27 @@
-"""Spatio-visual trace (SVT): per-frame tracked entities, boxes and keypoints.
+"""Spatio-visual traces with trackerless class and tracked-identity modes.
 
-The real SVT schema is not final, so this module fixes a minimal, explicit one
-that the DSL and executor depend on. Swap `SVT.load` for your own loader as long
-as it fills the same arrays.
-
-On-disk format (JSONL, one row per entity per frame):
-    {"frame": 12, "track_id": 1, "cls": "person",
-     "box": [x1, y1, x2, y2],
-     "kp": {"right_wrist": [x, y, conf], ...}}      # optional
-plus a header line first:
-    {"_meta": {"fps": 10, "width": 640, "height": 360, "n_frames": 300, "video": "path/or/null"}}
-
-Entity ids exposed to the model are "<cls>_<track_id>", e.g. "person_1".
+The default loader mode is ``class``. Rows are grouped by ``cls`` independently
+in every frame, and no identity is inferred between frames. The legacy
+``tracked`` mode remains available for files containing persistent
+``track_id`` values.
 """
 from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 
-COCO_KEYPOINTS = [
-    "nose", "left_eye", "right_eye", "left_ear", "right_ear",
-    "left_shoulder", "right_shoulder", "left_elbow", "right_elbow",
-    "left_wrist", "right_wrist", "left_hip", "right_hip",
-    "left_knee", "right_knee", "left_ankle", "right_ankle",
-]
+SVTMode = Literal["class", "tracked"]
 
 
 @dataclass
 class Track:
     entity_id: str
     cls: str
-    # (n_frames, 4) boxes in pixels, NaN where the entity is absent
-    boxes: np.ndarray
-    # keypoint name -> (n_frames, 3) [x, y, conf], NaN where absent
+    boxes: np.ndarray  # (n_frames, 4), NaN where absent
     keypoints: dict[str, np.ndarray] = field(default_factory=dict)
 
     def present(self) -> np.ndarray:
@@ -43,9 +29,42 @@ class Track:
 
     def summary(self, fps: float) -> dict:
         idx = np.flatnonzero(self.present())
-        out = {"entity": self.entity_id, "class": self.cls}
+        out = {"entity": self.entity_id, "class": self.cls, "selector": "track"}
         if idx.size:
-            out["visible_s"] = [round(idx[0] / fps, 2), round(idx[-1] / fps, 2)]
+            out["visible_s"] = [
+                round(float(idx[0] / fps), 2), round(float(idx[-1] / fps), 2)
+            ]
+            out["visible_frames"] = int(idx.size)
+        if self.keypoints:
+            out["parts"] = sorted(self.keypoints)
+        return out
+
+
+@dataclass
+class ClassDetections:
+    """All detections of one class, with frame-local slots rather than tracks."""
+
+    cls: str
+    boxes: np.ndarray  # (n_frames, max_instances, 4)
+    keypoints: dict[str, np.ndarray] = field(default_factory=dict)
+
+    def present(self) -> np.ndarray:
+        return np.any(~np.isnan(self.boxes[:, :, 0]), axis=1)
+
+    def summary(self, fps: float) -> dict:
+        present = self.present()
+        idx = np.flatnonzero(present)
+        per_frame = np.sum(~np.isnan(self.boxes[:, :, 0]), axis=1)
+        out = {
+            "entity": self.cls,
+            "class": self.cls,
+            "selector": "any",
+            "max_instances_per_frame": int(per_frame.max(initial=0)),
+        }
+        if idx.size:
+            out["visible_s"] = [
+                round(float(idx[0] / fps), 2), round(float(idx[-1] / fps), 2)
+            ]
             out["visible_frames"] = int(idx.size)
         if self.keypoints:
             out["parts"] = sorted(self.keypoints)
@@ -58,64 +77,151 @@ class SVT:
     width: int
     height: int
     n_frames: int
-    tracks: dict[str, Track]
+    tracks: dict[str, Track] = field(default_factory=dict)
     video: str | None = None
+    mode: SVTMode = "tracked"
+    classes: dict[str, ClassDetections] = field(default_factory=dict)
 
     @property
     def times(self) -> np.ndarray:
         return np.arange(self.n_frames) / self.fps
 
-    def entity(self, entity_id: str) -> Track:
-        if entity_id not in self.tracks:
-            raise KeyError(
-                f"unknown entity '{entity_id}'. Known: {sorted(self.tracks)}"
-            )
-        return self.tracks[entity_id]
+    def entity(self, entity: str) -> Track | ClassDetections:
+        collection = self.classes if self.mode == "class" else self.tracks
+        if entity not in collection:
+            noun = "class" if self.mode == "class" else "tracked entity"
+            raise KeyError(f"unknown {noun} '{entity}'. Known: {sorted(collection)}")
+        return collection[entity]
+
+    def boxes_for(self, entity: str) -> np.ndarray:
+        """Return boxes as (frame, instance, xyxy) in either mode."""
+
+        selected = self.entity(entity)
+        if isinstance(selected, ClassDetections):
+            return selected.boxes
+        return selected.boxes[:, None, :]
+
+    def keypoints_for(self, entity: str) -> dict[str, np.ndarray]:
+        """Return keypoints as (frame, instance, xyc) in either mode."""
+
+        selected = self.entity(entity)
+        if isinstance(selected, ClassDetections):
+            return selected.keypoints
+        return {name: values[:, None, :] for name, values in selected.keypoints.items()}
+
+    def class_for(self, entity: str) -> str:
+        return self.entity(entity).cls
 
     def list_entities(self) -> list[dict]:
-        return [t.summary(self.fps) for t in self.tracks.values()]
+        selected = self.classes.values() if self.mode == "class" else self.tracks.values()
+        return [item.summary(self.fps) for item in selected]
 
-    # ---------- IO ----------
     @classmethod
-    def load(cls, path: str | Path) -> "SVT":
+    def load(cls, path: str | Path, *, mode: SVTMode = "class") -> "SVT":
         path = Path(path)
-        with path.open() as f:
-            meta = json.loads(f.readline())["_meta"]
-            rows = [json.loads(line) for line in f if line.strip()]
-        n = int(meta["n_frames"])
-        tracks: dict[str, Track] = {}
-        for r in rows:
-            eid = f"{r['cls']}_{r['track_id']}"
-            t = tracks.get(eid)
-            if t is None:
-                t = Track(eid, r["cls"], np.full((n, 4), np.nan))
-                tracks[eid] = t
-            fr = int(r["frame"])
-            t.boxes[fr] = r["box"]
-            for name, xyc in (r.get("kp") or {}).items():
-                arr = t.keypoints.get(name)
-                if arr is None:
-                    arr = np.full((n, 3), np.nan)
-                    t.keypoints[name] = arr
-                arr[fr] = xyc
+        with path.open() as stream:
+            meta = json.loads(stream.readline())["_meta"]
+            rows = [json.loads(line) for line in stream if line.strip()]
+        n_frames = int(meta["n_frames"])
         video = meta.get("video")
         if video and not Path(video).is_absolute():
             video = str((path.parent / video).resolve())
-        return cls(meta["fps"], meta["width"], meta["height"], n, tracks, video)
+
+        if mode == "tracked":
+            return cls(
+                meta["fps"], meta["width"], meta["height"], n_frames,
+                tracks=_load_tracks(rows, n_frames), video=video, mode=mode,
+            )
+        if mode == "class":
+            return cls(
+                meta["fps"], meta["width"], meta["height"], n_frames,
+                video=video, mode=mode, classes=_load_classes(rows, n_frames),
+            )
+        raise ValueError("mode must be 'class' or 'tracked'")
 
     def save(self, path: str | Path) -> None:
+        """Save a tracked in-memory SVT in the legacy tracked JSONL format."""
+
+        if self.mode != "tracked":
+            raise ValueError("saving class-mode SVTs is not supported; preserve the source JSONL")
         path = Path(path)
-        with path.open("w") as f:
-            f.write(json.dumps({"_meta": {
+        with path.open("w") as stream:
+            stream.write(json.dumps({"_meta": {
                 "fps": self.fps, "width": self.width, "height": self.height,
-                "n_frames": self.n_frames, "video": self.video}}) + "\n")
-            for t in self.tracks.values():
-                cls_, tid = t.entity_id.rsplit("_", 1)
-                for fr in np.flatnonzero(t.present()):
-                    row = {"frame": int(fr), "track_id": int(tid), "cls": cls_,
-                           "box": [round(float(v), 1) for v in t.boxes[fr]]}
-                    kp = {k: [round(float(v), 1) for v in a[fr]]
-                          for k, a in t.keypoints.items() if not np.isnan(a[fr, 0])}
+                "n_frames": self.n_frames, "video": self.video, "tracked": True,
+            }}) + "\n")
+            for track in self.tracks.values():
+                cls_name, track_id = track.entity_id.rsplit("_", 1)
+                for frame in np.flatnonzero(track.present()):
+                    row = {
+                        "frame": int(frame), "track_id": int(track_id), "cls": cls_name,
+                        "box": [round(float(value), 1) for value in track.boxes[frame]],
+                    }
+                    kp = {
+                        name: [round(float(value), 1) for value in values[frame]]
+                        for name, values in track.keypoints.items()
+                        if not np.isnan(values[frame, 0])
+                    }
                     if kp:
                         row["kp"] = kp
-                    f.write(json.dumps(row) + "\n")
+                    stream.write(json.dumps(row) + "\n")
+
+
+def _valid_frame(row: dict, n_frames: int) -> int:
+    frame = int(row["frame"])
+    if not 0 <= frame < n_frames:
+        raise ValueError(f"frame {frame} outside 0..{n_frames - 1}")
+    return frame
+
+
+def _load_tracks(rows: list[dict], n_frames: int) -> dict[str, Track]:
+    tracks: dict[str, Track] = {}
+    for row in rows:
+        if "track_id" not in row:
+            raise ValueError(
+                "tracked mode requires track_id on every row; use --svt-mode class "
+                "for trackerless SVTs"
+            )
+        frame = _valid_frame(row, n_frames)
+        entity_id = f"{row['cls']}_{row['track_id']}"
+        track = tracks.get(entity_id)
+        if track is None:
+            track = Track(entity_id, row["cls"], np.full((n_frames, 4), np.nan))
+            tracks[entity_id] = track
+        track.boxes[frame] = row["box"]
+        for name, coordinates in (row.get("kp") or {}).items():
+            values = track.keypoints.setdefault(name, np.full((n_frames, 3), np.nan))
+            values[frame] = coordinates
+    return tracks
+
+
+def _load_classes(rows: list[dict], n_frames: int) -> dict[str, ClassDetections]:
+    grouped: dict[str, dict[int, list[dict]]] = {}
+    for row in rows:
+        frame = _valid_frame(row, n_frames)
+        cls_name = row.get("cls")
+        if not isinstance(cls_name, str) or not cls_name:
+            raise ValueError("every SVT row needs a non-empty cls")
+        grouped.setdefault(cls_name, {}).setdefault(frame, []).append(row)
+
+    classes: dict[str, ClassDetections] = {}
+    for cls_name, by_frame in grouped.items():
+        max_instances = max(len(items) for items in by_frame.values())
+        boxes = np.full((n_frames, max_instances, 4), np.nan)
+        part_names = {
+            name
+            for items in by_frame.values()
+            for row in items
+            for name in (row.get("kp") or {})
+        }
+        keypoints = {
+            name: np.full((n_frames, max_instances, 3), np.nan)
+            for name in part_names
+        }
+        for frame, items in by_frame.items():
+            for slot, row in enumerate(items):
+                boxes[frame, slot] = row["box"]
+                for name, coordinates in (row.get("kp") or {}).items():
+                    keypoints[name][frame, slot] = coordinates
+        classes[cls_name] = ClassDetections(cls_name, boxes, keypoints)
+    return classes

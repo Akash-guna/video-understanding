@@ -159,8 +159,14 @@ def crop_clip(svt: SVT, frames: FrameSource, interval: tuple[int, int],
               pad: float = 0.25, min_side_px: int = 96) -> list[Crop]:
     a, b = interval
     picks = np.unique(np.linspace(a, b, num=min(k, b - a + 1)).round().astype(int))
-    # union box of referenced entities over the interval
-    boxes = [svt.tracks[e].boxes[a:b + 1] for e in entities if e in svt.tracks]
+    # Union all referenced boxes over the interval. In class mode this includes
+    # every frame-local instance and deliberately makes no identity assumption.
+    boxes = []
+    for entity in entities:
+        try:
+            boxes.append(svt.boxes_for(entity)[a:b + 1].reshape(-1, 4))
+        except KeyError:
+            continue
     if boxes:
         allb = np.concatenate(boxes)
         allb = allb[~np.isnan(allb[:, 0])]

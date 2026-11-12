@@ -104,13 +104,14 @@ else
   if $PY -m svt_agent.make_demo "$TMP/data" >"$TMP/log" 2>&1; then pass "demo data written"
   else fail "make_demo: $(tail -1 "$TMP/log")"; fi
 
-  $PY -m svt_agent.run --svt "$TMP/data/demo.svt.jsonl" --model fake \
+  $PY -m svt_agent.run --svt "$TMP/data/demo.svt.jsonl" --svt-mode tracked --model fake \
       --question "How many times does the person touch the door?" >"$TMP/log" 2>&1
   if grep -q "STOP: answered" "$TMP/log"; then pass "planner + verifier loop (fake models)"
   else fail "fake run did not answer: $(tail -3 "$TMP/log" | tr '\n' ' ')"; fi
 
   # Same path eval_grid uses: verification off, text-only planner.
-  $PY -m svt_agent.eval_queries --devset "$TMP/data/demo_devset.jsonl" --model oracle \
+  $PY -m svt_agent.eval_queries --devset "$TMP/data/demo_devset.jsonl" \
+      --svt-mode tracked --model oracle \
       --out "$TMP/results" >"$TMP/log" 2>&1
   score="$($PY -c "import json,glob; print(json.load(open(glob.glob('$TMP/results/*/summary.json')[0]))['score'])" 2>/dev/null)"
   if [ "$score" = "1.0" ]; then pass "eval harness, oracle scores 1.0"
@@ -135,7 +136,8 @@ if [ "$GPU" = 1 ]; then
       pass "vLLM serves $KEY (TEXT_ONLY=$TEXT_ONLY)"
       $CT exec -B "$SCRATCH_DIR" "$SIF" python3 -m svt_agent.eval_queries \
           --devset "$TMP/data/demo_devset.jsonl" --base-url "http://localhost:$PORT/v1" \
-          --model svt-llm --prompt fewshot --thinking off --limit 3 --out "$TMP/gpu" >"$TMP/log" 2>&1
+          --svt-mode tracked --model svt-llm --prompt fewshot --thinking off \
+          --limit 3 --out "$TMP/gpu" >"$TMP/log" 2>&1
       sum="$(ls "$TMP"/gpu/*/summary.json 2>/dev/null | head -1)"
       if [ -z "$sum" ]; then
         fail "eval did not finish: $(tail -3 "$TMP/log" | tr '\n' ' ')"

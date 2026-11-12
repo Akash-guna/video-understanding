@@ -28,8 +28,11 @@ class _Strict(BaseModel):
 
 
 class Ref(_Strict):
-    """An entity, optionally narrowed to one body part (keypoint)."""
-    entity: str = Field(description="Entity id from list_entities, e.g. 'person_1'.")
+    """A class or tracked entity, optionally narrowed to one body part."""
+    entity: str = Field(
+        description=("Selector returned by list_entities: a class such as 'person' in "
+                     "class mode, or an id such as 'person_1' in tracked mode.")
+    )
     part: Optional[str] = Field(
         default=None,
         description="Keypoint name such as 'right_wrist'. Omit to use the whole box.",

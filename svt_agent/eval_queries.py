@@ -15,8 +15,10 @@ Metrics per question (averaged in summary.json):
 
 Example:
   python -m svt_agent.eval_queries --devset data/demo_devset.jsonl \
-      --base-url http://localhost:8000/v1 --model qwen38-27b --prompt fewshot --thinking off
-  python -m svt_agent.eval_queries --devset data/demo_devset.jsonl --model oracle   # pipeline check
+      --base-url http://localhost:8000/v1 --model qwen38-27b --prompt fewshot \
+      --thinking off --svt-mode tracked
+  python -m svt_agent.eval_queries --devset data/demo_devset.jsonl \
+      --model oracle --svt-mode tracked   # pipeline check
 """
 from __future__ import annotations
 
@@ -79,6 +81,7 @@ def main(argv=None):
     ap.add_argument("--base-url", default="http://localhost:8000/v1")
     ap.add_argument("--model", required=True, help="served model name, or 'oracle'")
     ap.add_argument("--prompt", default="fewshot", choices=["zero", "fewshot"])
+    ap.add_argument("--svt-mode", default="class", choices=["class", "tracked"])
     ap.add_argument("--thinking", default="off", choices=["off", "low", "medium", "xhigh"])
     ap.add_argument("--max-steps", type=int, default=6)
     ap.add_argument("--limit", type=int, default=None)
@@ -98,7 +101,7 @@ def main(argv=None):
     t_start = time.time()
     for r in rows:
         svt_path = str((base / r["svt"]).resolve()) if not Path(r["svt"]).is_absolute() else r["svt"]
-        svt = svts.setdefault(svt_path, SVT.load(svt_path))
+        svt = svts.setdefault(svt_path, SVT.load(svt_path, mode=a.svt_mode))
         gold = Executor(svt).run(r["gold"])
         if a.model == "oracle":
             planner = oracle_planner(r["gold"])

@@ -52,10 +52,15 @@ class ToolBox:
     def specs(self) -> list[dict]:
         tools = []
         if self.svt is not None:
+            entity_description = (
+                "List detector classes available in this trackerless video, including when "
+                "visible, maximum instances per frame, and body parts."
+                if self.svt.mode == "class" else
+                "List tracked entities in this video: id, class, when visible, and body parts."
+            )
             tools += [{"type": "function", "function": {
                 "name": "list_entities",
-                "description": "List tracked entities in this video: id, class, when visible, "
-                               "and body parts (keypoints) available.",
+                "description": entity_description,
                 "parameters": {"type": "object", "properties": {}}}},
             {"type": "function", "function": {
                 "name": "query_svt",
@@ -141,6 +146,7 @@ class ToolBox:
         assert self.svt is not None
         return {"fps": self.svt.fps, "duration_s": round(self.svt.n_frames / self.svt.fps, 2),
                 "frame_size": [self.svt.width, self.svt.height],
+                "mode": self.svt.mode,
                 "entities": self.svt.list_entities()}
 
     def query_svt(self, args: dict) -> dict:

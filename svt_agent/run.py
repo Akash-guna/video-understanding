@@ -7,10 +7,11 @@
   # hybrid SVT + video (planner and verifier can be the same server/model)
   python -m svt_agent.run --svt data/demo.svt.jsonl \
       --question "How many times does the person touch the door?" \
-      --base-url http://localhost:8000/v1 --model qwen38-27b
+      --base-url http://localhost:8000/v1 --model qwen38-27b --svt-mode tracked
 
   # dry run with a scripted fake model (no GPU)
-  python -m svt_agent.run --svt data/demo.svt.jsonl --question "..." --model fake
+  python -m svt_agent.run --svt data/demo.svt.jsonl --svt-mode tracked \
+      --question "..." --model fake
 """
 from __future__ import annotations
 
@@ -51,6 +52,11 @@ def fake_models():
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--svt", default=None, help="optional SVT JSONL path")
+    ap.add_argument(
+        "--svt-mode", choices=["class", "tracked"], default="class",
+        help=("interpret SVT rows as frame-local class detections (default), or use "
+              "persistent track_id values"),
+    )
     ap.add_argument("--video", default=None, help="optional source video path")
     ap.add_argument("--question", required=True)
     ap.add_argument("--base-url", default="http://localhost:8000/v1")
@@ -72,7 +78,7 @@ def main(argv=None):
     if not a.svt and a.no_verify:
         ap.error("video-only mode needs visual tools; remove --no-verify")
 
-    svt = SVT.load(a.svt) if a.svt else None
+    svt = SVT.load(a.svt, mode=a.svt_mode) if a.svt else None
     video_path = a.video or (svt.video if svt is not None else None)
     frames = VideoFrames(video_path) if video_path else frame_source_for(svt) if svt else None
     if a.model == "fake":

@@ -81,9 +81,63 @@ def test_unknown_part_message(svt):
 def test_save_load_roundtrip(svt, tmp_path):
     p = tmp_path / "s.jsonl"
     svt.save(p)
-    s2 = SVT.load(p)
+    s2 = SVT.load(p, mode="tracked")
     assert set(s2.tracks) == set(svt.tracks)
     assert Executor(s2).run(gold("touch_count")).count == 3
+
+
+def test_trackerless_class_mode_uses_all_frame_local_detections(tmp_path):
+    path = tmp_path / "trackerless.svt.jsonl"
+    records = [
+        {"_meta": {"fps": 1, "width": 200, "height": 100, "n_frames": 3,
+                   "tracked": False, "video": None}},
+        {"frame": 0, "detection_id": 0, "cls": "person", "box": [0, 0, 10, 20],
+         "kp": {"right_wrist": [9, 10, 0.9]}},
+        {"frame": 0, "detection_id": 1, "cls": "person", "box": [80, 0, 100, 20],
+         "kp": {"right_wrist": [99, 10, 0.9]}},
+        {"frame": 0, "detection_id": 2, "cls": "bag", "box": [105, 0, 115, 20]},
+        {"frame": 1, "detection_id": 0, "cls": "person", "box": [0, 0, 10, 20],
+         "kp": {"right_wrist": [9, 10, 0.9]}},
+        {"frame": 1, "detection_id": 1, "cls": "bag", "box": [50, 0, 60, 20]},
+    ]
+    path.write_text("\n".join(json.dumps(record) for record in records) + "\n")
+
+    trackerless = SVT.load(path)  # class is the default mode
+    assert trackerless.mode == "class"
+    assert set(trackerless.classes) == {"person", "bag"}
+    person = next(item for item in trackerless.list_entities() if item["class"] == "person")
+    assert person["selector"] == "any" and person["max_instances_per_frame"] == 2
+
+    nearest = Executor(trackerless).run({"query": "argmin", "signal": {
+        "op": "distance", "a": {"entity": "person", "part": "right_wrist"},
+        "b": {"entity": "bag"}}})
+    assert nearest.frame == 0 and nearest.value == 6
+
+    present = Executor(trackerless).run({"query": "when", "condition": {
+        "op": "present", "a": {"entity": "bag"}}})
+    assert present.intervals == [(0, 1)]
+
+
+def test_trackerless_mode_rejects_speed(tmp_path):
+    path = tmp_path / "trackerless.svt.jsonl"
+    path.write_text(
+        json.dumps({"_meta": {"fps": 1, "width": 20, "height": 20, "n_frames": 1}})
+        + "\n" + json.dumps({"frame": 0, "cls": "person", "box": [0, 0, 10, 10]}) + "\n"
+    )
+    trackerless = SVT.load(path)
+    with pytest.raises(ValueError, match="speed is unavailable in class mode"):
+        Executor(trackerless).run({"query": "argmax", "signal": {
+            "op": "speed", "a": {"entity": "person"}}})
+
+
+def test_trackerless_file_requires_explicit_tracked_mode_for_tracks(tmp_path):
+    path = tmp_path / "trackerless.svt.jsonl"
+    path.write_text(
+        json.dumps({"_meta": {"fps": 1, "width": 20, "height": 20, "n_frames": 1}})
+        + "\n" + json.dumps({"frame": 0, "cls": "person", "box": [0, 0, 10, 10]}) + "\n"
+    )
+    with pytest.raises(ValueError, match="requires track_id"):
+        SVT.load(path, mode="tracked")
 
 
 # ---------- agent loop ----------
@@ -142,6 +196,6 @@ def test_tool_specs_are_json_serializable(svt):
 def test_oracle_eval_scores_perfect(tmp_path):
     make_demo(tmp_path / "data")
     s = eval_main(["--devset", str(tmp_path / "data/demo_devset.jsonl"), "--model", "oracle",
-                   "--out", str(tmp_path / "res")])
+                   "--svt-mode", "tracked", "--out", str(tmp_path / "res")])
     assert s["score"] == 1.0 and s["exec_rate"] == 1.0
     assert (tmp_path / "res/grid.csv").exists()

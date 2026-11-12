@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import math
-import os
+from collections.abc import Callable
 from importlib.util import find_spec
 from itertools import islice
+import math
+import os
 from pathlib import Path
 from statistics import fmean
 from typing import Any, Iterable, Iterator
@@ -63,6 +64,7 @@ def _rtmlib_results(
     model: PoseModelSpec,
     device: str | None,
     bbox_threshold: float,
+    engines: tuple[Any, Any] | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Yield MMPose-shaped predictions using the lightweight ONNX runtime."""
 
@@ -74,23 +76,12 @@ def _rtmlib_results(
             "rtmlib and onnxruntime are required for the lightweight runtime."
         ) from error
 
-    runtime_device = device or "cpu"
-    model_cache = Path(__file__).resolve().parents[2] / "data" / "model_cache" / "rtmlib"
-    os.environ.setdefault("TORCH_HOME", str(model_cache))
-    detector = YOLOX(
-        model.detector_onnx_url,
-        model_input_size=(640, 640),
-        det_mode="human",
-        score_thr=bbox_threshold,
-        backend="onnxruntime",
-        device=runtime_device,
-    )
-    pose_estimator = RTMPose(
-        model.onnx_url,
-        model_input_size=model.input_size,
-        backend="onnxruntime",
-        device=runtime_device,
-    )
+    if engines is None:
+        detector, pose_estimator = _make_rtmlib_engines(
+            model, device, bbox_threshold
+        )
+    else:
+        detector, pose_estimator = engines
 
     capture = cv2.VideoCapture(str(video_path))
     if not capture.isOpened():
@@ -119,6 +110,38 @@ def _rtmlib_results(
             yield {"predictions": [predictions]}
     finally:
         capture.release()
+
+
+def _make_rtmlib_engines(
+    model: PoseModelSpec,
+    device: str | None,
+    bbox_threshold: float,
+) -> tuple[Any, Any]:
+    try:
+        from rtmlib import RTMPose, YOLOX
+    except ImportError as error:
+        raise RuntimeError(
+            "rtmlib and onnxruntime are required for the lightweight runtime."
+        ) from error
+
+    runtime_device = device or "cpu"
+    model_cache = Path(__file__).resolve().parents[2] / "data" / "model_cache" / "rtmlib"
+    os.environ.setdefault("TORCH_HOME", str(model_cache))
+    detector = YOLOX(
+        model.detector_onnx_url,
+        model_input_size=(640, 640),
+        det_mode="human",
+        score_thr=bbox_threshold,
+        backend="onnxruntime",
+        device=runtime_device,
+    )
+    pose_estimator = RTMPose(
+        model.onnx_url,
+        model_input_size=model.input_size,
+        backend="onnxruntime",
+        device=runtime_device,
+    )
+    return detector, pose_estimator
 
 
 def read_video_metadata(video_path: str | Path) -> dict[str, int | float]:
@@ -252,6 +275,7 @@ def _frame_records(
     model: PoseModelSpec,
     fps: float,
     max_frames: int | None,
+    progress_callback: Callable[[], None] | None = None,
 ) -> Iterator[dict[str, object]]:
     limited_results = islice(results, max_frames) if max_frames is not None else results
     for frame_number, result in enumerate(limited_results):
@@ -264,6 +288,8 @@ def _frame_records(
                 for index, instance in enumerate(instances)
             ],
         }
+        if progress_callback is not None:
+            progress_callback()
 
 
 def detect_skeletons(
@@ -274,6 +300,8 @@ def detect_skeletons(
     device: str | None = None,
     bbox_threshold: float = 0.3,
     max_frames: int | None = None,
+    progress_callback: Callable[[], None] | None = None,
+    engine: Any | tuple[Any, Any] | None = None,
 ) -> list[dict[str, object]]:
     """Detect labeled skeleton points in each frame of a video.
 
@@ -293,7 +321,7 @@ def detect_skeletons(
     metadata = read_video_metadata(path)
     selected_runtime = resolve_runtime(runtime)
     if selected_runtime == "mmpose":
-        inferencer = _make_inferencer(model, device)
+        inferencer = engine or _make_inferencer(model, device)
         results = inferencer(
             str(path),
             show=False,
@@ -301,9 +329,39 @@ def detect_skeletons(
             bbox_thr=bbox_threshold,
         )
     else:
-        results = _rtmlib_results(path, model, device, bbox_threshold)
+        results = _rtmlib_results(
+            path,
+            model,
+            device,
+            bbox_threshold,
+            engines=engine if isinstance(engine, tuple) else None,
+        )
     return list(
-        _frame_records(results, model, float(metadata["fps"]), max_frames)
+        _frame_records(
+            results,
+            model,
+            float(metadata["fps"]),
+            max_frames,
+            progress_callback=progress_callback,
+        )
+    )
+
+
+def load_pose_engine(
+    *,
+    model_key: str = DEFAULT_MODEL_KEY,
+    runtime: str = "auto",
+    device: str | None = None,
+    bbox_threshold: float = 0.3,
+) -> tuple[str, Any | tuple[Any, Any]]:
+    """Load a reusable pose engine and return its resolved runtime."""
+
+    model = get_model_spec(model_key)
+    selected_runtime = resolve_runtime(runtime)
+    if selected_runtime == "mmpose":
+        return selected_runtime, _make_inferencer(model, device)
+    return selected_runtime, _make_rtmlib_engines(
+        model, device, bbox_threshold
     )
 
 

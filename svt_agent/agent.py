@@ -44,7 +44,7 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
     msgs: list[dict] = [
         {"role": "system", "content": planner_system(
             prompt_variant, verify=tb.enable_verify, has_svt=svt is not None,
-            has_video=tb.enable_video,
+            has_video=tb.enable_video, svt_mode=svt.mode if svt is not None else "class",
         )},
         {"role": "user", "content": question},
     ]

@@ -18,6 +18,7 @@ set -euo pipefail
 source "${SLURM_SUBMIT_DIR:-.}/hpc/common.sh"
 MODEL_KEY="${MODEL_KEY:?set MODEL_KEY}"
 DEVSET="${DEVSET:-data/demo_devset.jsonl}"
+SVT_MODE="${SVT_MODE:-tracked}"
 PROMPTS="${PROMPTS:-zero fewshot}"
 THINKING="${THINKING:-off low xhigh}"
 PORT=$((8000 + SLURM_JOB_ID % 1000))
@@ -31,7 +32,8 @@ for p in $PROMPTS; do
     echo "=== $MODEL_KEY prompt=$p thinking=$t ==="
     $CT exec -B "$SCRATCH_DIR" "$SIF" python3 -m svt_agent.eval_queries \
       --devset "$DEVSET" --base-url "http://localhost:$PORT/v1" --model svt-llm \
-      --tag "$MODEL_KEY" --prompt "$p" --thinking "$t" --out results || echo "run failed: $p/$t"
+      --svt-mode "$SVT_MODE" --tag "$MODEL_KEY" --prompt "$p" --thinking "$t" \
+      --out results || echo "run failed: $p/$t"
   done
 done
 column -s, -t < results/grid.csv | tail -n +1

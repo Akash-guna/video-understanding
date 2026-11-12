@@ -18,9 +18,57 @@ def _require_opencv() -> Any:
     return cv2
 
 
+def _trackerless_entity(record: dict[str, Any]) -> dict[str, Any]:
+    """Convert one frame-local SVT row to the visualizer entity schema."""
+
+    entity: dict[str, Any] = {
+        "category": record.get("cls", "object"),
+        "bbox": record.get("box"),
+    }
+    if isinstance(record.get("score"), (int, float)):
+        entity["detection_confidence"] = record["score"]
+    if isinstance(record.get("pose_score"), (int, float)):
+        entity["pose_confidence"] = record["pose_score"]
+    if isinstance(record.get("matched_prompt"), str):
+        entity["matched_prompt"] = record["matched_prompt"]
+
+    keypoints = []
+    for label, coordinates in (record.get("kp") or {}).items():
+        if not isinstance(label, str) or not isinstance(coordinates, (list, tuple)):
+            continue
+        if len(coordinates) < 2:
+            continue
+        point = {
+            "label": label,
+            "x": coordinates[0],
+            "y": coordinates[1],
+            "confidence": coordinates[2] if len(coordinates) >= 3 else 1.0,
+        }
+        keypoints.append(point)
+    if keypoints:
+        entity["keypoints"] = keypoints
+    return entity
+
+
+def _add_known_pose_model(metadata: dict[str, Any]) -> None:
+    """Add skeleton edges when an SVT names a model known to this repository."""
+
+    pose_model = metadata.get("pose_model")
+    if not isinstance(pose_model, str) or isinstance(metadata.get("model"), dict):
+        return
+    try:
+        from experiments.skeleton_detector.models import get_model_spec
+
+        metadata["model"] = get_model_spec(pose_model).to_json()
+    except (ImportError, ValueError):
+        # Unknown third-party models still render boxes and keypoint dots.
+        return
+
+
 def _load_jsonl(path: Path) -> dict[str, Any]:
     metadata: dict[str, Any] = {}
     frames: list[dict[str, Any]] = []
+    trackerless_frames: dict[int, dict[str, Any]] = {}
     with path.open(encoding="utf-8") as stream:
         for line_number, line in enumerate(stream, start=1):
             if not line.strip():
@@ -32,7 +80,9 @@ def _load_jsonl(path: Path) -> dict[str, Any]:
             if not isinstance(record, dict):
                 raise ValueError(f"JSONL record at {path}:{line_number} must be an object")
             record_type = record.get("record_type")
-            if record_type == "metadata":
+            if isinstance(record.get("_meta"), dict):
+                metadata.update(record["_meta"])
+            elif record_type == "metadata":
                 metadata.update(
                     {key: value for key, value in record.items() if key != "record_type"}
                 )
@@ -40,10 +90,24 @@ def _load_jsonl(path: Path) -> dict[str, Any]:
                 frames.append(
                     {key: value for key, value in record.items() if key != "record_type"}
                 )
+            elif isinstance(record.get("frame"), int) and "cls" in record:
+                frame_number = int(record["frame"])
+                frame = trackerless_frames.setdefault(
+                    frame_number,
+                    {"frame_number": frame_number, "detections": []},
+                )
+                frame["detections"].append(_trackerless_entity(record))
             else:
                 raise ValueError(
                     f"JSONL record at {path}:{line_number} is neither metadata nor a frame"
                 )
+    if trackerless_frames:
+        if frames:
+            raise ValueError(
+                f"JSONL at {path} mixes grouped frames with frame-local SVT rows"
+            )
+        frames = [trackerless_frames[number] for number in sorted(trackerless_frames)]
+        _add_known_pose_model(metadata)
     return {**metadata, "frames": frames}
 
 

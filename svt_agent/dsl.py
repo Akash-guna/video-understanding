@@ -173,6 +173,118 @@ def parse_query(args: dict) -> QuerySVT:
     return QuerySVT.model_validate(args)
 
 
+def _compact_ref(value: str) -> dict:
+    """Turn ``person.right_wrist`` into the private executor representation."""
+
+    if not isinstance(value, str) or not value:
+        raise ValueError("entity references must be non-empty strings")
+    if "." in value:
+        entity, part = value.rsplit(".", 1)
+        if not entity or not part:
+            raise ValueError(f"invalid entity reference '{value}'")
+        return {"entity": entity, "part": part}
+    return {"entity": value}
+
+
+def _compact_signal(value: dict) -> dict:
+    if not isinstance(value, dict):
+        raise ValueError("signal must be an object")
+    op = value.get("op")
+    out = {"op": op}
+    if op in ("distance", "iou"):
+        out.update(a=_compact_ref(value.get("a")), b=_compact_ref(value.get("b")))
+        if op == "distance":
+            if "normalize" in value:
+                out["normalize"] = value["normalize"]
+            if "to_box_edge" in value:
+                out["to_box_edge"] = value["to_box_edge"]
+    elif op == "speed":
+        out["a"] = _compact_ref(value.get("a"))
+        if "unit" in value:
+            out["unit"] = value["unit"]
+    elif op == "in_region":
+        out.update(a=_compact_ref(value.get("a")), region=value.get("region"))
+    else:
+        raise ValueError(f"unknown signal op '{op}'")
+    return out
+
+
+def _compact_condition(value: dict) -> dict:
+    if not isinstance(value, dict):
+        raise ValueError("condition must be an object")
+    op = value.get("op")
+    if op == "present":
+        return {"op": op, "a": _compact_ref(value.get("entity"))}
+    if op in ("lt", "gt"):
+        return {"op": op, "value": value.get("value"),
+                "signal": _compact_signal(value.get("signal"))}
+    if op in ("and", "or"):
+        return {"op": op, "args": [_compact_condition(item) for item in value.get("args", [])]}
+    if op == "not":
+        return {"op": op, "arg": _compact_condition(value.get("arg"))}
+    raise ValueError(f"unknown condition op '{op}'")
+
+
+def parse_compact_query(args: dict) -> QuerySVT:
+    """Parse the small model-facing DSL into the private typed executor DSL."""
+
+    if not isinstance(args, dict):
+        raise ValueError("query must be an object")
+    kind = args.get("query")
+    out: dict = {"query": kind}
+    if kind in ("when", "count", "first"):
+        out["condition"] = _compact_condition(args.get("condition"))
+        if "min_duration" in args:
+            out["min_duration_s"] = args["min_duration"]
+        if "merge_gap" in args:
+            out["merge_gap_s"] = args["merge_gap"]
+    elif kind in ("argmin", "argmax"):
+        out["signal"] = _compact_signal(args.get("signal"))
+    else:
+        raise ValueError(f"unknown query '{kind}'")
+    if "window" in args:
+        out["window_s"] = args["window"]
+    return QuerySVT.model_validate({"q": out})
+
+
+def compact_from_internal(query: dict) -> dict:
+    """Convert stored gold/demo queries to the public compact DSL."""
+
+    def ref(value: dict) -> str:
+        return value["entity"] + (f".{value['part']}" if value.get("part") else "")
+
+    def signal(value: dict) -> dict:
+        out = {"op": value["op"], "a": ref(value["a"])}
+        if "b" in value:
+            out["b"] = ref(value["b"])
+        for old, new in (("region", "region"), ("normalize", "normalize"),
+                         ("to_box_edge", "to_box_edge"), ("unit", "unit")):
+            if old in value:
+                out[new] = value[old]
+        return out
+
+    def condition(value: dict) -> dict:
+        op = value["op"]
+        if op == "present":
+            return {"op": op, "entity": ref(value["a"])}
+        if op in ("lt", "gt"):
+            return {"op": op, "value": value["value"], "signal": signal(value["signal"])}
+        if op in ("and", "or"):
+            return {"op": op, "args": [condition(item) for item in value["args"]]}
+        return {"op": op, "arg": condition(value["arg"])}
+
+    out = {"query": query["query"]}
+    if "condition" in query:
+        out["condition"] = condition(query["condition"])
+    if "signal" in query:
+        out["signal"] = signal(query["signal"])
+    for old, new in (("window_s", "window"), ("min_duration_s", "min_duration"),
+                     ("merge_gap_s", "merge_gap")):
+        if old in query:
+            out[new] = query[old]
+    return out
+
+
 def entities_in(obj) -> set[str]:
     """All entity ids referenced anywhere in a query (used for cropping)."""
     out: set[str] = set()

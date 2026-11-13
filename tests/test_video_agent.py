@@ -29,8 +29,7 @@ def test_video_only_agent_inspects_without_svt():
             return Reply(None, [ToolCall("i1", "get_video_info", "{}")])
         if n_tool == 1:
             return Reply(None, [ToolCall("i2", "inspect_interval", json.dumps({
-                "start_s": 0, "end_s": 5, "num_frames": 3,
-                "instruction": "What happens?",
+                "range": [0, 5], "n": 3, "ask": "What happens?",
             }))])
         return Reply("A person enters the room.")
 
@@ -45,7 +44,7 @@ def test_video_only_agent_inspects_without_svt():
     assert result.stop_reason == "answered"
     assert result.answer == "A person enters the room."
     assert len(result.video_inspections) == 1
-    assert result.video_inspections[0]["sampled_times_s"] == [0.0, 2.5, 5.0]
+    assert result.video_inspections[0]["sampled_at"] == [0.0, 2.5, 5.0]
     assert "get_video_info" in seen_system[0]
     assert "query_svt" not in seen_system[0]
     assert result.cost["summary"]["inspector"]["images"] == 3
@@ -62,7 +61,7 @@ def test_video_timestamp_errors_are_returned_to_model():
     box = ToolBox(None, CostLog(), frames=FakeVideo(),
                   verifier=ScriptedChat([]), enable_verify=True)
     out = box.call("inspect_frames", json.dumps({
-        "timestamps_s": [100], "instruction": "What is visible?",
+        "at": [100], "ask": "What is visible?",
     }))
     assert "error" in out and "outside video duration" in out["error"]
 

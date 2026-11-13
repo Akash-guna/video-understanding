@@ -34,6 +34,7 @@ from .agent import run_agent
 from .executor import Executor, Result
 from .llm import OpenAIChat, Reply, ScriptedChat, ToolCall
 from .svt import SVT
+from .dsl import compact_from_internal
 
 ARGMIN_TOL_S = 0.5
 
@@ -70,7 +71,7 @@ def oracle_planner(gold: dict) -> ScriptedChat:
     """Calls the gold query. Scores should be 1.0: tests the harness, not a model."""
     return ScriptedChat([
         Reply(None, [ToolCall("c1", "list_entities", "{}")]),
-        Reply(None, [ToolCall("c2", "query_svt", json.dumps({"q": gold}))]),
+        Reply(None, [ToolCall("c2", "query_svt", json.dumps(compact_from_internal(gold)))]),
         Reply("Answered from the query result."),
     ], model="oracle")
 

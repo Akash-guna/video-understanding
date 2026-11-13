@@ -27,9 +27,8 @@ from .svt import SVT
 
 def fake_models():
     """A scripted planner that asks the touch-count question, and a verifier that says yes."""
-    q = {"q": {"query": "count", "condition": {"op": "lt", "value": 5, "signal": {
-        "op": "distance", "a": {"entity": "person_1", "part": "right_wrist"},
-        "b": {"entity": "door_1"}}}}}
+    q = {"query": "count", "condition": {"op": "lt", "value": 5, "signal": {
+        "op": "distance", "a": "person_1.right_wrist", "b": "door_1"}}}
 
     def planner(msgs, tools):
         n_tool = sum(m["role"] == "tool" for m in msgs)
@@ -39,9 +38,9 @@ def fake_models():
             return Reply(None, [ToolCall("c2", "query_svt", json.dumps(q))])
         if n_tool == 2:
             return Reply(None, [ToolCall("c3", "verify", json.dumps(
-                {"result_id": "r1", "question": "Is the person's hand touching the door?"}))])
+                {"result": "r1", "ask": "Is the person's hand touching the door?"}))])
         v = json.loads(msgs[-1]["content"])["verdicts"]
-        kept = [x["clip_s"] for x in v if x["verdict"] == "yes"]
+        kept = [x["at"] for x in v if x["answer"] == "yes"]
         return Reply(f"{len(kept)} times, at " + ", ".join(f"{a}-{b} s" for a, b in kept) + ".")
 
     verifier = ScriptedChat(lambda m, t: Reply('{"verdict": "yes", "reason": "hand on the door"}'),

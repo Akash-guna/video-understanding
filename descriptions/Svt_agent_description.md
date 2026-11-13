@@ -7,7 +7,7 @@ vLLM's OpenAI-compatible API, sized for **one A100 40 GB**.
 ```
 question ─► planner LLM ──► video inspection tools ──► source video
                  │
-                 ├────────► list_entities / query_svt ──► optional SVT (NumPy)
+                 ├────────► list_entities / query_svt / relate ──► optional SVT (NumPy)
                  │                         │ intervals + boxes
                  │◄──────── verify ◄───────┘
                  ▼
@@ -20,8 +20,8 @@ question ─► planner LLM ──► video inspection tools ──► source vi
 | --- | --- |
 | `svt_agent/svt.py` | SVT data model and JSONL loader. **The format is a placeholder** for your real schema. |
 | `svt_agent/dsl.py` | Typed query language (Pydantic): signals → conditions → queries. |
-| `svt_agent/executor.py` | Runs DSL queries with NumPy; returns intervals or a moment. |
-| `svt_agent/tools.py` | Dynamic video tools (`get_video_info`, `inspect_frames`, `inspect_interval`) and optional SVT tools (`list_entities`, `query_svt`, `verify`). |
+| `svt_agent/executor.py` | Runs compact DSL queries and wildcard relation ranking with NumPy. |
+| `svt_agent/tools.py` | Compact video tools and optional SVT tools (`list_entities`, `query_svt`, `relate`, `verify`). |
 | `svt_agent/frames.py` | Video metadata, timestamp/frame access (OpenCV/PyAV), synthetic frames and entity-centred cropping. |
 | `svt_agent/llm.py` | vLLM client (thinking on/off, `reasoning_effort`), scripted fake model, cost log. |
 | `svt_agent/agent.py` | The planner loop. |
@@ -62,7 +62,7 @@ python -m svt_agent.run --video data/example.mp4 --svt data/example.svt.jsonl \
 ```
 
 Video tools are `get_video_info`, `inspect_frames`, and `inspect_interval`. In hybrid mode the
-planner also receives `list_entities`, `query_svt`, and `verify`. `--no-verify` disables all
+planner also receives `list_entities`, `query_svt`, `relate`, and `verify`. `--no-verify` disables all
 visual tools and therefore cannot be used in video-only mode.
 
 ## Run on the HPC (A100 40 GB)

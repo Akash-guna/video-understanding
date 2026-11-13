@@ -10,7 +10,6 @@ import json
 import re
 
 import numpy as np
-from pydantic import ValidationError
 
 from . import dsl
 from .executor import Executor, Result
@@ -18,16 +17,6 @@ from .frames import Crop, FrameSource, crop_clip, frames_at_times
 from .llm import CostLog
 from .prompts import VIDEO_INSPECTOR_SYSTEM, VERIFIER_SYSTEM
 from .svt import SVT
-
-
-def _schema(model) -> dict:
-    s = model.model_json_schema()
-    s.pop("title", None)
-    # A bare oneOf/$ref has no "type", so XML-style tool parsers keep the value as a string.
-    for p in s.get("properties", {}).values():
-        if "type" not in p and ("oneOf" in p or "$ref" in p or "anyOf" in p):
-            p["type"] = "object"
-    return s
 
 
 class ToolBox:
@@ -64,11 +53,37 @@ class ToolBox:
                 "parameters": {"type": "object", "properties": {}}}},
             {"type": "function", "function": {
                 "name": "query_svt",
-                "description": "Run one query on the video's spatio-visual trace. Put the query "
-                               "object under 'q'. Returns intervals (when/count/first) or a "
-                               "moment (argmin/argmax), and a result_id.",
-                "parameters": _schema(dsl.QuerySVT)}},
+                "description": "Run a compact geometry query. Entity references are strings "
+                               "such as 'person' or 'person.right_wrist'.",
+                "parameters": {"type": "object", "properties": {
+                    "query": {"enum": ["when", "count", "first", "argmin", "argmax"]},
+                    "condition": {"type": "object"},
+                    "signal": {"type": "object"},
+                    "window": {"type": "array", "items": {"type": ["number", "null"]},
+                               "minItems": 2, "maxItems": 2},
+                    "min_duration": {"type": "number", "minimum": 0},
+                    "merge_gap": {"type": "number", "minimum": 0}},
+                    "required": ["query"]}}},
             ]
+            if self.svt.mode == "class":
+                tools.append({"type": "function", "function": {
+                    "name": "relate",
+                    "description": "Rank classes matching target by their geometric relation "
+                                   "to source. Regex patterns are allowed. Higher match is better.",
+                    "parameters": {"type": "object", "properties": {
+                        "source": {"type": "object", "properties": {
+                            "entity": {"type": "string"}, "part": {"type": "string"}},
+                            "required": ["entity"]},
+                        "target": {"oneOf": [
+                            {"type": "string"},
+                            {"type": "object", "properties": {
+                                "entity": {"type": "string"}, "part": {"type": "string"}},
+                             "required": ["entity"]}]},
+                        "top_k": {"type": "integer", "minimum": 1, "maximum": 20},
+                        "max_at": {"type": "integer", "minimum": 1, "maximum": 10},
+                        "min_gap": {"type": "number", "minimum": 0},
+                        "min_match": {"type": "number", "minimum": 0, "maximum": 1}},
+                        "required": ["source", "target"]}}})
         if self.enable_video:
             tools += [
                 {"type": "function", "function": {
@@ -77,24 +92,20 @@ class ToolBox:
                     "parameters": {"type": "object", "properties": {}}}},
                 {"type": "function", "function": {
                     "name": "inspect_frames",
-                    "description": "Visually inspect exact timestamps from the video. Returns "
-                                   "a grounded observation from a vision model.",
+                    "description": "Visually inspect exact timestamps.",
                     "parameters": {"type": "object", "properties": {
-                        "timestamps_s": {"type": "array", "items": {"type": "number"},
-                                         "minItems": 1, "maxItems": 8},
-                        "instruction": {"type": "string"}},
-                        "required": ["timestamps_s", "instruction"]}}},
+                        "at": {"type": "array", "items": {"type": "number"},
+                               "minItems": 1, "maxItems": 8},
+                        "ask": {"type": "string"}},
+                        "required": ["at", "ask"]}}},
                 {"type": "function", "function": {
-                    "name": "inspect_interval",
-                    "description": "Uniformly sample and visually inspect a time interval. Use "
-                                   "broad intervals first, then narrow based on the observation.",
+                    "name": "inspect_interval", "description": "Inspect samples from a range.",
                     "parameters": {"type": "object", "properties": {
-                        "start_s": {"type": "number", "minimum": 0},
-                        "end_s": {"type": "number", "minimum": 0},
-                        "num_frames": {"type": "integer", "minimum": 1, "maximum": 8,
-                                       "default": 6},
-                        "instruction": {"type": "string"}},
-                        "required": ["start_s", "end_s", "instruction"]}}},
+                        "range": {"type": "array", "items": {"type": "number"},
+                                  "minItems": 2, "maxItems": 2},
+                        "n": {"type": "integer", "minimum": 1, "maximum": 8},
+                        "ask": {"type": "string"}},
+                        "required": ["range", "ask"]}}},
             ]
         if self.enable_verify:
             tools.append({"type": "function", "function": {
@@ -103,11 +114,9 @@ class ToolBox:
                                "referenced entities and asks an image model a yes/no question "
                                "per clip.",
                 "parameters": {"type": "object", "properties": {
-                    "result_id": {"type": "string"},
-                    "question": {"type": "string",
-                                 "description": "Yes/no question about what the crops should show."},
-                    "max_clips": {"type": "integer", "default": 3, "minimum": 1, "maximum": 8}},
-                    "required": ["result_id", "question"]}}})
+                    "result": {"type": "string"}, "ask": {"type": "string"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 8}},
+                    "required": ["result", "ask"]}}})
         return tools
 
     # ---------- dispatch ----------
@@ -121,6 +130,7 @@ class ToolBox:
         fn = {
             "list_entities": self.list_entities if self.svt is not None else None,
             "query_svt": self.query_svt if self.svt is not None else None,
+            "relate": self.relate if self.svt is not None and self.svt.mode == "class" else None,
             "get_video_info": self.get_video_info if self.enable_video else None,
             "inspect_frames": self.inspect_frames if self.enable_video else None,
             "inspect_interval": self.inspect_interval if self.enable_video else None,
@@ -128,7 +138,7 @@ class ToolBox:
         }.get(name)
         if fn is None:
             return self._fail("unknown_tool", name, arguments, f"no tool named '{name}'")
-        if name == "query_svt":
+        if name in ("query_svt", "relate"):
             return fn(args)
         try:
             return fn(**args)
@@ -144,21 +154,25 @@ class ToolBox:
     # ---------- tools ----------
     def list_entities(self, **_) -> dict:
         assert self.svt is not None
-        return {"fps": self.svt.fps, "duration_s": round(self.svt.n_frames / self.svt.fps, 2),
-                "frame_size": [self.svt.width, self.svt.height],
-                "mode": self.svt.mode,
-                "entities": self.svt.list_entities()}
+        entities = []
+        for item in self.svt.list_entities():
+            compact = {"class": item["class"]}
+            if self.svt.mode == "tracked":
+                compact["id"] = item["entity"]
+            if item.get("parts"):
+                compact["parts"] = item["parts"]
+            entities.append(compact)
+        return {"entities": entities}
 
     def query_svt(self, args: dict) -> dict:
         assert self.ex is not None
         rec = {"args": args, "ok": False}
         self.queries.append(rec)
         try:
-            q = dsl.parse_query(args)
-        except ValidationError as e:
-            errs = "; ".join(f"{'.'.join(map(str, x['loc']))}: {x['msg']}" for x in e.errors()[:6])
+            q = dsl.parse_compact_query(args)
+        except (ValueError, TypeError) as e:
             rec["error"] = "schema"
-            return self._fail("schema", "query_svt", args, f"invalid query: {errs}")
+            return self._fail("schema", "query_svt", args, f"invalid query: {e}")
         try:
             res = self.ex.run(q)
         except (KeyError, ValueError, TypeError) as e:
@@ -167,17 +181,36 @@ class ToolBox:
         rid = f"r{len(self.results) + 1}"
         self.results[rid] = res
         rec.update(ok=True, result_id=rid, parsed=q.model_dump(mode="json"))
-        return {"result_id": rid, **res.to_model_json()}
+        return {"id": rid, **res.to_compact_json()}
 
-    def verify(self, result_id: str, question: str, max_clips: int = 3, **_) -> dict:
+    def relate(self, args: dict) -> dict:
+        assert self.ex is not None
+        rec = {"tool": "relate", "args": args, "ok": False}
+        self.queries.append(rec)
+        try:
+            res = self.ex.relate(
+                args.get("source"), args.get("target"),
+                top_k=int(args.get("top_k", 5)), max_at=int(args.get("max_at", 3)),
+                min_gap_s=float(args.get("min_gap", 0.5)),
+                min_match=float(args.get("min_match", 0.0)),
+            )
+        except (KeyError, ValueError, TypeError) as e:
+            rec["error"] = "execution"
+            return self._fail("execution", "relate", args, str(e).strip("'\""))
+        rid = f"r{len(self.results) + 1}"
+        self.results[rid] = res
+        rec.update(ok=True, result_id=rid, parsed=args)
+        return {"id": rid, **res.to_compact_json()}
+
+    def verify(self, result: str, ask: str, limit: int = 3, **_) -> dict:
         assert self.svt is not None and self.frames is not None
-        res = self.results.get(result_id)
+        res = self.results.get(result)
         if res is None:
-            return self._fail("execution", "verify", {"result_id": result_id},
-                              f"unknown result_id '{result_id}'. Known: {sorted(self.results)}")
-        clips = res.candidate_intervals()[:max_clips]
+            return self._fail("execution", "verify", {"result": result},
+                              f"unknown result '{result}'. Known: {sorted(self.results)}")
+        clips = res.candidate_intervals()[:limit]
         if not clips:
-            return {"result_id": result_id, "verdicts": [], "note": "no candidates to verify"}
+            return {"more": False, "verdicts": []}
         verdicts = []
         for a, b in clips:
             crops = crop_clip(self.svt, self.frames, (a, b), res.entities,
@@ -185,54 +218,58 @@ class ToolBox:
             content = [{"type": "text",
                         "text": f"Frames at t = {', '.join(str(c.time_s) for c in crops)} s."}]
             content += [{"type": "image_url", "image_url": {"url": c.data_uri()}} for c in crops]
-            content.append({"type": "text", "text": f"Question: {question}"})
+            content.append({"type": "text", "text": f"Question: {ask}"})
             msgs = [{"role": "system", "content": VERIFIER_SYSTEM},
                     {"role": "user", "content": content}]
             reply = self.verifier.chat(msgs)
             self.cost.add("verifier", getattr(self.verifier, "model", "?"), reply, n_images=len(crops))
             v = _parse_verdict(reply.content or "")
-            v["clip_s"] = [round(a / self.svt.fps, 2), round((b + 1) / self.svt.fps, 2)]
-            verdicts.append(v)
-        out = {"result_id": result_id, "question": question, "verdicts": verdicts}
-        if len(res.candidate_intervals()) > len(clips):
-            out["note"] = f"only the first {len(clips)} candidates were checked"
-        self.verifications.append(out)
+            verdicts.append({"at": [round(a / self.svt.fps, 2),
+                                      round((b + 1) / self.svt.fps, 2)],
+                             "answer": v["verdict"], "confidence": v.get("confidence")})
+        out = {"more": len(res.candidate_intervals()) > len(clips), "verdicts": verdicts}
+        self.verifications.append({"result": result, "ask": ask, **out})
         return out
 
     def get_video_info(self, **_) -> dict:
         assert self.frames is not None
-        return self.frames.info().to_json()
+        info = self.frames.info()
+        return {"duration": round(info.duration_s, 3), "fps": round(info.fps, 3),
+                "size": [info.width, info.height]}
 
-    def inspect_frames(self, timestamps_s: list[float], instruction: str, **_) -> dict:
-        if not timestamps_s or len(timestamps_s) > 8:
-            return self._fail("bad_args", "inspect_frames", {"timestamps_s": timestamps_s},
-                              "timestamps_s must contain 1 to 8 timestamps")
+    def inspect_frames(self, at: list[float], ask: str, **_) -> dict:
+        if not at or len(at) > 8:
+            return self._fail("bad_args", "inspect_frames", {"at": at},
+                              "at must contain 1 to 8 timestamps")
         try:
-            crops = frames_at_times(self.frames, [float(t) for t in timestamps_s])
+            crops = frames_at_times(self.frames, [float(t) for t in at])
         except (TypeError, ValueError, IndexError) as e:
-            return self._fail("execution", "inspect_frames", {"timestamps_s": timestamps_s}, str(e))
-        return self._inspect(crops, instruction, "inspect_frames")
+            return self._fail("execution", "inspect_frames", {"at": at}, str(e))
+        return self._inspect(crops, ask, "inspect_frames")
 
-    def inspect_interval(self, start_s: float, end_s: float, instruction: str,
-                         num_frames: int = 6, **_) -> dict:
+    def inspect_interval(self, range: list[float], ask: str, n: int = 6, **_) -> dict:  # noqa: A002
         assert self.frames is not None
         info = self.frames.info()
+        if not isinstance(range, list) or len(range) != 2:
+            return self._fail("bad_args", "inspect_interval", {"range": range},
+                              "range must be [start, end]")
+        start_s, end_s = map(float, range)
         if not 0 <= start_s < end_s <= info.duration_s:
             return self._fail(
                 "bad_args", "inspect_interval", {"start_s": start_s, "end_s": end_s},
                 f"interval must satisfy 0 <= start < end <= {info.duration_s:.3f}",
             )
-        if not 1 <= num_frames <= 8:
-            return self._fail("bad_args", "inspect_interval", {"num_frames": num_frames},
-                              "num_frames must be between 1 and 8")
+        if not 1 <= n <= 8:
+            return self._fail("bad_args", "inspect_interval", {"n": n},
+                              "n must be between 1 and 8")
         last_time = (info.n_frames - 1) / info.fps
-        timestamps = np.linspace(start_s, min(end_s, last_time), num_frames).tolist()
+        timestamps = np.linspace(start_s, min(end_s, last_time), n).tolist()
         try:
             crops = frames_at_times(self.frames, timestamps)
         except (TypeError, ValueError, IndexError) as e:
             return self._fail("execution", "inspect_interval", {"start_s": start_s,
                               "end_s": end_s}, str(e))
-        return self._inspect(crops, instruction, "inspect_interval",
+        return self._inspect(crops, ask, "inspect_interval",
                              interval_s=[round(start_s, 3), round(end_s, 3)])
 
     def _inspect(self, crops: list[Crop], instruction: str, tool: str,
@@ -257,10 +294,10 @@ class ToolBox:
         self.cost.add("inspector", getattr(self.verifier, "model", "?"), reply,
                       n_images=len(prepared))
         parsed = _parse_observation(reply.content or "")
-        out = {"sampled_times_s": times, **parsed}
-        if interval_s is not None:
-            out["interval_s"] = interval_s
-        self.video_inspections.append({"tool": tool, "instruction": instruction, **out})
+        out = {"answer": parsed["observation"], "at": parsed["relevant_times_s"],
+               "confidence": parsed["confidence"]}
+        self.video_inspections.append({"tool": tool, "ask": instruction,
+                                       "sampled_at": times, "range": interval_s, **out})
         return out
 
 
@@ -271,12 +308,12 @@ def _parse_verdict(text: str) -> dict:
             d = json.loads(m.group(0))
             v = str(d.get("verdict", "unclear")).lower()
             return {"verdict": v if v in ("yes", "no", "unclear") else "unclear",
-                    "reason": str(d.get("reason", ""))[:200]}
+                    "confidence": d.get("confidence")}
         except json.JSONDecodeError:
             pass
     low = text.lower()
     v = "yes" if re.search(r"\byes\b", low) else "no" if re.search(r"\bno\b", low) else "unclear"
-    return {"verdict": v, "reason": text.strip()[:200]}
+    return {"verdict": v, "confidence": None}
 
 
 def _parse_observation(text: str) -> dict:

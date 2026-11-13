@@ -87,7 +87,7 @@ def planner_system(variant: str = "fewshot", verify: bool = True,
         parts.append(FEWSHOT)
     elif variant not in ("zero", "fewshot"):
         raise ValueError(f"unknown prompt variant '{variant}'")
-    return "\n\n".join(parts)
+    return "\n\n".join(parts).strip()
 
 
 VERIFIER_SYSTEM = '''\

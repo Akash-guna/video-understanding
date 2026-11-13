@@ -199,6 +199,27 @@ def test_tool_specs_are_json_serializable(svt):
     json.dumps(specs)
 
 
+def test_system_prompt_can_be_overridden(svt):
+    seen = []
+
+    def planner(messages, tools):
+        seen.append(messages[0]["content"])
+        return Reply("done")
+
+    run_agent("q", svt, ScriptedChat(planner), verify=False, system_prompt="custom prompt")
+    assert seen == ["custom prompt"]
+
+
+def test_bundled_system_prompt_matches_default_hybrid_prompt():
+    from pathlib import Path
+    from svt_agent.prompts import planner_system
+
+    bundled = (Path(__file__).parents[1] / "svt_agent/system_prompt.txt").read_text().strip()
+    assert bundled == planner_system(
+        "fewshot", verify=True, has_svt=True, has_video=True, svt_mode="class"
+    )
+
+
 def test_compact_query_tool_output(svt):
     from svt_agent.llm import CostLog
     from svt_agent.tools import ToolBox

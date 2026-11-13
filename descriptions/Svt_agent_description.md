@@ -26,6 +26,7 @@ question ─► planner LLM ──► video inspection tools ──► source vi
 | `svt_agent/llm.py` | vLLM client (thinking on/off, `reasoning_effort`), scripted fake model, cost log. |
 | `svt_agent/agent.py` | The planner loop. |
 | `svt_agent/prompts.py` | Planner prompt variants (`zero`, `fewshot`) and the verifier prompt. |
+| `svt_agent/system_prompt.txt` | Editable default hybrid prompt; pass with `--system-prompt`. |
 | `svt_agent/eval_queries.py` | Requirement-2 study: scores the planner's queries against gold queries. |
 | `svt_agent/demo_scene.py` | Synthetic 30 s scene with known answers (door touches, a kick, a distractor cup). |
 | `hpc/` | Apptainer + SLURM scripts: setup, interactive server, per-model eval grid. |

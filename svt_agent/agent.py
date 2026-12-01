@@ -35,17 +35,17 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
               frames: FrameSource | None = None,
               prompt_variant: str = "fewshot", verify: bool = True, max_steps: int = 8,
               keep_reasoning: bool = True, frames_per_clip: int = 4,
-              crop_side: int = 448) -> AgentResult:
+              crop_side: int = 448, system_prompt: str | None = None) -> AgentResult:
     cost = CostLog()
     tb = ToolBox(svt, cost, frames=frames, verifier=verifier, enable_verify=verify,
                  frames_per_clip=frames_per_clip, crop_side=crop_side)
     if svt is None and not tb.enable_video:
         raise ValueError("agent needs an SVT or enabled video inspection tools")
     msgs: list[dict] = [
-        {"role": "system", "content": planner_system(
-            prompt_variant, verify=tb.enable_verify, has_svt=svt is not None,
-            has_video=tb.enable_video, svt_mode=svt.mode if svt is not None else "class",
-        )},
+        {"role": "system", "content": system_prompt or planner_system(
+             prompt_variant, verify=tb.enable_verify, has_svt=svt is not None,
+             has_video=tb.enable_video, svt_mode=svt.mode if svt is not None else "class",
+         )},
         {"role": "user", "content": question},
     ]
     tools = tb.specs()

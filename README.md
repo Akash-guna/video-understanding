@@ -399,3 +399,33 @@ Use `--svt-mode tracked` only for legacy SVTs that contain persistent
 `track_id` values. Trackerless class mode evaluates every detection of a class
 in each frame and does not infer identity across frames; consequently, speed
 queries are unavailable in this mode.
+
+## Paired AGQA Evaluation
+
+Run the same deterministically sampled AGQA questions with and without SVT:
+
+```bash
+$CT exec \
+  --nv \
+  -B "$SCRATCH_DIR" \
+  "$SIF" \
+  python3 -m svt_agent.eval_agqa \
+  --question-file data/agqa/questions/test_balanced.txt \
+  --video-dir data/agqa/videos \
+  --svt-dir data/agqa/svt \
+  --model svt-llm \
+  --base-url http://localhost:8000/v1 \
+  --seed 42 \
+  --max-videos 25 \
+  --questions-per-video 1 \
+  --svt-system-prompt svt_agent/system_prompt2.txt \
+  --video-system-prompt svt_agent/video_only_system_prompt.txt \
+  --out-dir results/agqa_paired_seed42_n25 \
+  --verbose
+```
+
+Omit `--max-videos` to evaluate every video that has a source video, generated
+SVT, and question in the selected AGQA split. The result directory contains
+`per_question.jsonl`, a flat `per_question.csv`, `summary.json`, the immutable
+run configuration in `manifest.json`, and full traces under `traces/`. Rerunning
+the same command resumes by skipping completed questions.

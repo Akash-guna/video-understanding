@@ -62,7 +62,7 @@ def test_query_param_declares_object_type(svt):
     from svt_agent.llm import CostLog
     from svt_agent.tools import ToolBox
     spec = next(t for t in ToolBox(svt, CostLog()).specs() if t["function"]["name"] == "query_svt")
-    assert spec["function"]["parameters"]["properties"]["q"]["type"] == "object"
+    assert "query" in spec["function"]["parameters"]["properties"]
 
 
 def test_schema_errors_are_readable():
@@ -117,6 +117,13 @@ def test_trackerless_class_mode_uses_all_frame_local_detections(tmp_path):
         "op": "present", "a": {"entity": "bag"}}})
     assert present.intervals == [(0, 1)]
 
+    related = Executor(trackerless).relate(
+        {"entity": "person", "part": ".*_wrist"}, ".*", max_at=1,
+    ).to_compact_json()
+    assert related["matches"][0]["class"] == "bag"
+    assert related["matches"][0]["at"] == [[0.0, 0.083]]
+    assert related["more"] is True
+
 
 def test_trackerless_mode_rejects_speed(tmp_path):
     path = tmp_path / "trackerless.svt.jsonl"
@@ -161,9 +168,9 @@ def test_bad_tool_calls_are_returned_to_model(svt):
             seen.append(json.loads(msgs[-1]["content"]))
         script = [
             [ToolCall("a", "query_svt", "{not json")],
-            [ToolCall("b", "query_svt", json.dumps({"q": {"query": "count"}}))],
-            [ToolCall("c", "query_svt", json.dumps({"q": {"query": "argmin", "signal": {
-                "op": "speed", "a": {"entity": "person_9"}}}}))],
+            [ToolCall("b", "query_svt", json.dumps({"query": "count"}))],
+            [ToolCall("c", "query_svt", json.dumps({"query": "argmin", "signal": {
+                "op": "speed", "a": "person_9"}}))],
             [ToolCall("d", "teleport", "{}")],
         ]
         return Reply(None, script[n]) if n < len(script) else Reply("gave up")
@@ -190,6 +197,40 @@ def test_tool_specs_are_json_serializable(svt):
         "inspect_interval", "verify",
     ]
     json.dumps(specs)
+
+
+def test_system_prompt_can_be_overridden(svt):
+    seen = []
+
+    def planner(messages, tools):
+        seen.append(messages[0]["content"])
+        return Reply("done")
+
+    run_agent("q", svt, ScriptedChat(planner), verify=False, system_prompt="custom prompt")
+    assert seen == ["custom prompt"]
+
+
+def test_bundled_system_prompt_matches_default_hybrid_prompt():
+    from pathlib import Path
+    from svt_agent.prompts import planner_system
+
+    bundled = (Path(__file__).parents[1] / "svt_agent/system_prompt.txt").read_text().strip()
+    assert bundled == planner_system(
+        "fewshot", verify=True, has_svt=True, has_video=True, svt_mode="class"
+    )
+
+
+def test_compact_query_tool_output(svt):
+    from svt_agent.llm import CostLog
+    from svt_agent.tools import ToolBox
+    box = ToolBox(svt, CostLog(), enable_verify=False)
+    out = box.call("query_svt", json.dumps({
+        "query": "count",
+        "condition": {"op": "lt", "value": 5, "signal": {
+            "op": "distance", "a": "person_1.right_wrist", "b": "door_1"}},
+    }))
+    assert out["id"] == "r1" and out["count"] == 3
+    assert set(out) == {"id", "more", "at", "count"}
 
 
 # ---------- eval ----------

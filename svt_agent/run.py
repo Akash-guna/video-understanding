@@ -27,9 +27,8 @@ from .svt import SVT
 
 def fake_models():
     """A scripted planner that asks the touch-count question, and a verifier that says yes."""
-    q = {"q": {"query": "count", "condition": {"op": "lt", "value": 5, "signal": {
-        "op": "distance", "a": {"entity": "person_1", "part": "right_wrist"},
-        "b": {"entity": "door_1"}}}}}
+    q = {"query": "count", "condition": {"op": "lt", "value": 5, "signal": {
+        "op": "distance", "a": "person_1.right_wrist", "b": "door_1"}}}
 
     def planner(msgs, tools):
         n_tool = sum(m["role"] == "tool" for m in msgs)
@@ -39,9 +38,9 @@ def fake_models():
             return Reply(None, [ToolCall("c2", "query_svt", json.dumps(q))])
         if n_tool == 2:
             return Reply(None, [ToolCall("c3", "verify", json.dumps(
-                {"result_id": "r1", "question": "Is the person's hand touching the door?"}))])
+                {"result": "r1", "ask": "Is the person's hand touching the door?"}))])
         v = json.loads(msgs[-1]["content"])["verdicts"]
-        kept = [x["clip_s"] for x in v if x["verdict"] == "yes"]
+        kept = [x["at"] for x in v if x["answer"] == "yes"]
         return Reply(f"{len(kept)} times, at " + ", ".join(f"{a}-{b} s" for a, b in kept) + ".")
 
     verifier = ScriptedChat(lambda m, t: Reply('{"verdict": "yes", "reason": "hand on the door"}'),
@@ -65,6 +64,10 @@ def main(argv=None):
     ap.add_argument("--verifier-model", default=None, help="defaults to --model")
     ap.add_argument("--thinking", default="off", choices=["off", "low", "medium", "xhigh"])
     ap.add_argument("--prompt", default="fewshot", choices=["zero", "fewshot"])
+    ap.add_argument(
+        "--system-prompt", default=None, metavar="PATH",
+        help="read the planner system prompt verbatim from a text file",
+    )
     ap.add_argument("--no-verify", action="store_true",
                     help="disable all visual tools; requires --svt")
     ap.add_argument("--frames-per-clip", type=int, default=4)
@@ -79,6 +82,15 @@ def main(argv=None):
         ap.error("video-only mode needs visual tools; remove --no-verify")
 
     svt = SVT.load(a.svt, mode=a.svt_mode) if a.svt else None
+    system_prompt = None
+    if a.system_prompt:
+        prompt_path = Path(a.system_prompt)
+        try:
+            system_prompt = prompt_path.read_text().strip()
+        except OSError as e:
+            ap.error(f"cannot read --system-prompt '{prompt_path}': {e}")
+        if not system_prompt:
+            ap.error(f"--system-prompt '{prompt_path}' is empty")
     video_path = a.video or (svt.video if svt is not None else None)
     frames = VideoFrames(video_path) if video_path else frame_source_for(svt) if svt else None
     if a.model == "fake":
@@ -93,7 +105,8 @@ def main(argv=None):
                               thinking=False, max_tokens=256)
     res = run_agent(a.question, svt, planner, verifier=verifier, frames=frames,
                     prompt_variant=a.prompt, verify=not a.no_verify, max_steps=a.max_steps,
-                    frames_per_clip=a.frames_per_clip, crop_side=a.crop_side)
+                    frames_per_clip=a.frames_per_clip, crop_side=a.crop_side,
+                    system_prompt=system_prompt)
     print("ANSWER:", res.answer)
     print("STOP:", res.stop_reason, "| steps:", res.steps)
     for q in res.queries:

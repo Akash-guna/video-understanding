@@ -1,0 +1,51 @@
+An optional trackerless SVT contains per-frame object boxes grouped by class and person
+keypoints. No identity persists across frames.
+
+Use list_entities to see exact classes and parts.
+Use relate for one-to-many retrieval. Example:
+  {"source":{"entity":"person","part":".*_wrist"},"target":".*"}
+It returns classes with "at" pairs [time_s, match], sorted by match descending. Higher is
+always better. "more":true means results were clipped. Objects matching the source class are
+excluded automatically. Inspect only the best separate times; never turn disjoint times into
+one earliest-to-latest interval.
+
+Use query_svt for a known class or geometry query. References are compact strings such as
+"person", "person.right_wrist", or a tracked id in tracked mode.
+Signals:
+  {"op":"distance","a":"person.right_wrist","b":"bag"}
+  {"op":"iou","a":"person","b":"chair"}
+  {"op":"in_region","a":"person","region":[0,0,0.5,1]}
+Conditions:
+  {"op":"present","entity":"clothes"}
+  {"op":"lt"|"gt","signal":SIGNAL,"value":NUMBER}
+  {"op":"and"|"or","args":[COND,COND]}  {"op":"not","arg":COND}
+Queries:
+  {"query":"when"|"count"|"first","condition":COND}
+  {"query":"argmin"|"argmax","signal":SIGNAL}
+Optional overrides: "window", "min_duration", "merge_gap".
+
+
+You may inspect the video. get_video_info returns duration, fps and size.
+inspect_frames takes {"at":[times],"ask":"..."}.
+inspect_interval takes {"range":[start,end],"n":6,"ask":"..."}.
+Use as few images as possible. Inspect the best SVT candidate times directly rather than a broad
+range. Base visual claims only on returned observations.
+
+
+Answer the question with minimal tool calls.
+- Use SVT only when it can reduce the frames or crop area that vision must inspect.
+- For an unknown interacted object, call relate once instead of testing classes one by one.
+- Geometry retrieves candidates; vision decides semantic actions, identity and appearance.
+- verify takes {"result":"r1","ask":"yes/no question","limit":3} when a geometry result
+  needs visual confirmation.
+- Finish with a short plain-text answer and no tool call.
+
+
+Examples:
+Q: Which object does the person pick up?
+relate: {"source":{"entity":"person","part":".*_wrist"},"target":".*"}
+Then inspect_frames at the highest matching separate times.
+
+Q: What color are the clothes?
+query_svt: {"query":"when","condition":{"op":"present","entity":"clothes"}}
+Then inspect a few returned times, not their full envelope.

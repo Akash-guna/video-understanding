@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import re
 
 import numpy as np
 
@@ -20,6 +21,7 @@ class Result:
     entities: set[str] = field(default_factory=set)
     fps: float = 1.0
     note: str | None = None
+    matches: list[dict] = field(default_factory=list)
 
     @property
     def count(self) -> int:
@@ -50,7 +52,32 @@ class Result:
             out["note"] = self.note
         return out
 
+    def to_compact_json(self, max_items: int = 20) -> dict:
+        """Small response sent to the planner; traces may retain richer data."""
+
+        seconds = lambda frame: round(frame / self.fps, 2)  # noqa: E731
+        if self.kind == "relate":
+            return {"more": bool(self.note), "matches": [
+                {"class": item["class"], "at": item["at"]} for item in self.matches
+            ]}
+        if self.kind in ("when", "count", "first"):
+            intervals = [[seconds(a), seconds(b + 1)] for a, b in self.intervals]
+            out = {"more": len(intervals) > max_items, "at": intervals[:max_items]}
+            if self.kind == "count":
+                out["count"] = self.count
+            return out
+        return {
+            "at": None if self.frame is None else seconds(self.frame),
+            "value": None if self.value is None else round(self.value, 3),
+        }
+
     def candidate_intervals(self, pad_s: float = 0.5) -> list[tuple[int, int]]:
+        if self.matches:
+            pad = int(round(pad_s * self.fps))
+            return [
+                (max(0, item["frame"] - pad), item["frame"] + pad)
+                for match in self.matches for item in match.get("_points", [])
+            ]
         if self.intervals:
             return list(self.intervals)
         if self.frame is not None:
@@ -251,6 +278,112 @@ class Executor:
         frame = int(np.nanargmin(values) if isinstance(q, dsl.ArgMin) else np.nanargmax(values))
         return Result(q.query, frame=frame, value=float(values[frame]),
                       entities=entities, fps=self.svt.fps)
+
+    def relate(self, source: dict, target, *, top_k: int = 5, max_at: int = 3,
+               min_gap_s: float = 0.5, min_match: float = 0.0) -> Result:
+        """Rank target classes against a source using automatic point/box geometry."""
+
+        if self.svt.mode != "class":
+            raise ValueError("relate requires trackerless class mode")
+        source_entity = source.get("entity") if isinstance(source, dict) else None
+        source_part = source.get("part") if isinstance(source, dict) else None
+        if not source_entity:
+            raise ValueError("source.entity is required")
+        self.svt.entity(source_entity)
+
+        target_entity = target.get("entity") if isinstance(target, dict) else target
+        target_part = target.get("part") if isinstance(target, dict) else None
+        if not isinstance(target_entity, str) or not target_entity:
+            raise ValueError("target must be a pattern string or {entity, part}")
+        try:
+            target_re = re.compile(target_entity)
+        except Exception as e:
+            raise ValueError(f"invalid target pattern '{target_entity}': {e}") from e
+
+        source_points = self._pattern_points(source_entity, source_part) if source_part else None
+        source_boxes = None if source_part else self.svt.boxes_for(source_entity)
+        candidates = []
+        for name in sorted(self.svt.classes):
+            if name == source_entity or target_re.fullmatch(name) is None:
+                continue
+            try:
+                target_points = self._pattern_points(name, target_part) if target_part else None
+            except ValueError:
+                continue
+            target_boxes = None if target_part else self.svt.boxes_for(name)
+            if source_points is not None and target_points is not None:
+                values = self._reduce(np.linalg.norm(
+                    source_points[:, :, None, :] - target_points[:, None, :, :], axis=3), "min")
+                metric = "distance"
+            elif source_points is not None:
+                centers = self._box_centers(target_boxes)
+                values = self._reduce(np.linalg.norm(
+                    source_points[:, :, None, :] - centers[:, None, :, :], axis=3), "min")
+                metric = "distance"
+            elif target_points is not None:
+                centers = self._box_centers(source_boxes)
+                values = self._reduce(np.linalg.norm(
+                    centers[:, :, None, :] - target_points[:, None, :, :], axis=3), "min")
+                metric = "distance"
+            else:
+                values = self.signal(dsl.IoU(
+                    op="iou", a=dsl.Ref(entity=source_entity), b=dsl.Ref(entity=name)))
+                metric = "iou"
+
+            scores = values if metric == "iou" else 1.0 / (1.0 + values)
+            threshold = scores > 0 if metric == "iou" and min_match == 0 else scores >= min_match
+            valid = np.flatnonzero(~np.isnan(scores) & threshold)
+            if not valid.size:
+                continue
+            order = valid[np.argsort(scores[valid])[::-1]]
+            selected: list[int] = []
+            gap = max(1, int(round(min_gap_s * self.svt.fps)))
+            for frame in order:
+                if all(abs(int(frame) - other) >= gap for other in selected):
+                    selected.append(int(frame))
+                if len(selected) >= max_at:
+                    break
+            points = [{"frame": frame, "score": float(scores[frame])} for frame in selected]
+            candidates.append({"class": name, "metric": metric, "_points": points,
+                               "_available": int(valid.size)})
+
+        candidates.sort(key=lambda item: item["_points"][0]["score"], reverse=True)
+        chosen = candidates[:top_k]
+        more = len(candidates) > len(chosen) or any(
+            item["_available"] > len(item["_points"]) for item in chosen
+        )
+        public = []
+        for item in chosen:
+            public.append({
+                "class": item["class"],
+                "at": [[round(point["frame"] / self.svt.fps, 2), round(point["score"], 3)]
+                       for point in item["_points"]],
+                "_points": item["_points"],
+            })
+        entities = {source_entity, *(item["class"] for item in chosen)}
+        return Result("relate", entities=entities, fps=self.svt.fps,
+                      matches=public, note="truncated" if more else None)
+
+    def _pattern_points(self, entity: str, pattern: str | None) -> np.ndarray:
+        if not pattern:
+            raise ValueError("part pattern is required")
+        try:
+            part_re = re.compile(pattern)
+        except Exception as e:
+            raise ValueError(f"invalid part pattern '{pattern}': {e}") from e
+        keypoints = self.svt.keypoints_for(entity)
+        matched = [values for name, values in keypoints.items() if part_re.fullmatch(name)]
+        if not matched:
+            raise ValueError(f"'{entity}' has no parts matching '{pattern}'")
+        values = np.concatenate(matched, axis=1)
+        points = values[:, :, :2].copy()
+        points[~(values[:, :, 2] >= KP_MIN_CONF)] = np.nan
+        return points
+
+    @staticmethod
+    def _box_centers(boxes: np.ndarray) -> np.ndarray:
+        return np.stack(((boxes[:, :, 0] + boxes[:, :, 2]) / 2,
+                         (boxes[:, :, 1] + boxes[:, :, 3]) / 2), axis=2)
 
 
 def runs(mask: np.ndarray, merge_gap: int = 0, min_len: int = 1) -> list[tuple[int, int]]:

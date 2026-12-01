@@ -1,0 +1,520 @@
+"""Paired AGQA evaluation: hybrid SVT+video versus video-only.
+
+The evaluator samples videos deterministically, selects questions for each sampled
+video, runs both agent modes, and records answers, gold labels, token/image usage,
+latency, errors, and full traces. Results are appended after every question so an
+interrupted run can resume safely.
+
+Example:
+  python -m svt_agent.eval_agqa \
+    --question-file data/agqa/questions/test_balanced.txt \
+    --video-dir data/agqa/videos --svt-dir data/agqa/svt \
+    --model svt-llm --max-videos 25 --seed 42 --verbose
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import random
+import re
+import string
+import time
+from collections import defaultdict
+from pathlib import Path
+from typing import Any, Iterator
+
+from .agent import AgentResult, run_agent
+from .frames import VideoFrames
+from .llm import OpenAIChat
+from .svt import SVT
+
+
+class _JSONStream:
+    """Incrementally decode one large top-level JSON object."""
+
+    def __init__(self, path: Path, chunk_size: int = 1024 * 1024):
+        self.stream = path.open(encoding="utf-8")
+        self.chunk_size = chunk_size
+        self.buffer = ""
+        self.pos = 0
+        self.eof = False
+        self.decoder = json.JSONDecoder()
+
+    def close(self) -> None:
+        self.stream.close()
+
+    def _read(self) -> bool:
+        if self.eof:
+            return False
+        if self.pos:
+            self.buffer = self.buffer[self.pos:]
+            self.pos = 0
+        chunk = self.stream.read(self.chunk_size)
+        if not chunk:
+            self.eof = True
+            return False
+        self.buffer += chunk
+        return True
+
+    def _ensure(self) -> bool:
+        return self.pos < len(self.buffer) or self._read()
+
+    def skip_space(self) -> None:
+        while True:
+            while self.pos < len(self.buffer) and self.buffer[self.pos].isspace():
+                self.pos += 1
+            if self.pos < len(self.buffer) or not self._read():
+                return
+
+    def take(self, expected: str) -> None:
+        self.skip_space()
+        if not self._ensure() or self.buffer[self.pos] != expected:
+            found = self.buffer[self.pos:self.pos + 20]
+            raise ValueError(f"expected {expected!r}, found {found!r}")
+        self.pos += 1
+
+    def decode(self) -> Any:
+        self.skip_space()
+        while True:
+            try:
+                value, end = self.decoder.raw_decode(self.buffer, self.pos)
+                self.pos = end
+                return value
+            except json.JSONDecodeError:
+                if not self._read():
+                    raise
+
+
+def iter_question_records(path: str | Path) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Yield ``(question_id, record)`` without loading the huge AGQA JSON at once."""
+
+    reader = _JSONStream(Path(path))
+    try:
+        reader.take("{")
+        reader.skip_space()
+        if reader._ensure() and reader.buffer[reader.pos] == "}":
+            reader.pos += 1
+            return
+        while True:
+            question_id = reader.decode()
+            if not isinstance(question_id, str):
+                raise ValueError("AGQA question keys must be strings")
+            reader.take(":")
+            record = reader.decode()
+            if not isinstance(record, dict):
+                raise ValueError(f"AGQA record {question_id!r} must be an object")
+            yield question_id, record
+            reader.skip_space()
+            if not reader._ensure():
+                raise ValueError("unexpected end of AGQA question file")
+            delimiter = reader.buffer[reader.pos]
+            reader.pos += 1
+            if delimiter == "}":
+                break
+            if delimiter != ",":
+                raise ValueError(f"expected ',' or '}}', found {delimiter!r}")
+    finally:
+        reader.close()
+
+
+def eligible_video_ids(video_dir: Path, svt_dir: Path) -> list[str]:
+    videos = {path.stem for path in video_dir.glob("*.mp4")}
+    svts = {
+        path.name.removesuffix(".svt.jsonl")
+        for path in svt_dir.glob("*.svt.jsonl")
+    }
+    return sorted(videos & svts)
+
+
+def video_ids_with_questions(question_file: Path, eligible: list[str]) -> list[str]:
+    """Return eligible video ids that actually occur in this AGQA split."""
+
+    eligible_set = set(eligible)
+    found = {
+        record.get("video_id")
+        for _, record in iter_question_records(question_file)
+        if record.get("video_id") in eligible_set
+    }
+    return sorted(found)
+
+
+def select_video_ids(ids: list[str], seed: int, max_videos: int | None) -> list[str]:
+    selected = list(ids)
+    random.Random(seed).shuffle(selected)
+    return selected if max_videos is None else selected[:max_videos]
+
+
+def sample_questions(
+    question_file: Path,
+    video_ids: list[str],
+    questions_per_video: int,
+    seed: int,
+) -> list[dict[str, Any]]:
+    """Reservoir-sample questions per video using stable per-video RNGs."""
+
+    wanted = set(video_ids)
+    samples: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    seen: dict[str, int] = defaultdict(int)
+    rngs = {video_id: random.Random(f"{seed}:{video_id}") for video_id in video_ids}
+    for question_id, record in iter_question_records(question_file):
+        video_id = record.get("video_id")
+        if video_id not in wanted:
+            continue
+        candidate = {"question_id": question_id, **record}
+        seen[video_id] += 1
+        bucket = samples[video_id]
+        if len(bucket) < questions_per_video:
+            bucket.append(candidate)
+        else:
+            replacement = rngs[video_id].randrange(seen[video_id])
+            if replacement < questions_per_video:
+                bucket[replacement] = candidate
+    return [question for video_id in video_ids for question in samples.get(video_id, [])]
+
+
+def normalize_answer(value: Any) -> str:
+    text = str(value or "").lower().translate(str.maketrans("", "", string.punctuation))
+    return " ".join(word for word in text.split() if word not in {"a", "an", "the"})
+
+
+def answer_scores(prediction: str | None, gold: Any) -> dict[str, bool]:
+    predicted = normalize_answer(prediction)
+    expected = normalize_answer(gold)
+    exact = bool(expected) and predicted == expected
+    if expected in {"yes", "no"}:
+        match = re.match(r"^\s*(yes|no)\b", str(prediction or ""), re.I)
+        relaxed = bool(match and match.group(1).lower() == expected)
+    else:
+        relaxed = bool(expected) and re.search(
+            rf"(?:^|\s){re.escape(expected)}(?:$|\s)", predicted
+        ) is not None
+    return {"exact_match": exact, "relaxed_match": relaxed}
+
+
+def compact_metrics(result: AgentResult, gold: Any, wall_s: float) -> dict[str, Any]:
+    summary = result.cost["summary"]
+    roles = [value for value in summary.values() if isinstance(value, dict)]
+    prompt_tokens = sum(int(role.get("prompt_tokens", 0)) for role in roles)
+    completion_tokens = sum(int(role.get("completion_tokens", 0)) for role in roles)
+    return {
+        "answer": result.answer,
+        **answer_scores(result.answer, gold),
+        "stop": result.stop_reason,
+        "steps": result.steps,
+        "llm_calls": summary.get("llm_calls", 0),
+        "tool_errors": summary.get("tool_errors", 0),
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+        "images": sum(int(role.get("images", 0)) for role in roles),
+        "llm_latency_s": round(sum(float(role.get("latency_s", 0)) for role in roles), 3),
+        "wall_s": round(wall_s, 3),
+        "by_role": {key: value for key, value in summary.items() if isinstance(value, dict)},
+    }
+
+
+def failed_metrics(error: Exception, wall_s: float) -> dict[str, Any]:
+    return {
+        "answer": None,
+        "exact_match": False,
+        "relaxed_match": False,
+        "error": repr(error)[:1000],
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "images": 0,
+        "llm_calls": 0,
+        "tool_errors": 0,
+        "llm_latency_s": 0,
+        "wall_s": round(wall_s, 3),
+    }
+
+
+def read_prompt(path: str | None) -> str | None:
+    if path is None:
+        return None
+    prompt = Path(path).read_text().strip()
+    if not prompt:
+        raise ValueError(f"system prompt is empty: {path}")
+    return prompt
+
+
+def run_mode(
+    mode: str,
+    *,
+    question: str,
+    gold: Any,
+    video_path: Path,
+    svt_path: Path,
+    planner: OpenAIChat,
+    verifier: OpenAIChat,
+    system_prompt: str | None,
+    max_steps: int,
+    prompt_variant: str,
+    frames_per_clip: int,
+    crop_side: int,
+) -> tuple[dict[str, Any], AgentResult | None]:
+    started = time.monotonic()
+    try:
+        frames = VideoFrames(str(video_path))
+        svt = SVT.load(svt_path, mode="class") if mode == "svt" else None
+        result = run_agent(
+            question,
+            svt,
+            planner,
+            verifier=verifier,
+            frames=frames,
+            prompt_variant=prompt_variant,
+            max_steps=max_steps,
+            frames_per_clip=frames_per_clip,
+            crop_side=crop_side,
+            system_prompt=system_prompt,
+        )
+        return compact_metrics(result, gold, time.monotonic() - started), result
+    except Exception as error:  # one failed sample must not stop a long benchmark
+        return failed_metrics(error, time.monotonic() - started), None
+
+
+def paired_record(question: dict[str, Any], svt: dict, video: dict) -> dict[str, Any]:
+    return {
+        "question_id": question["question_id"],
+        "video_id": question["video_id"],
+        "question": question["question"],
+        "gold_answer": question.get("answer"),
+        "metadata": {
+            key: question.get(key)
+            for key in ("ans_type", "semantic", "structural", "steps", "program")
+            if key in question
+        },
+        "svt": svt,
+        "video_only": video,
+        "difference": {
+            "tokens_saved_by_svt": video["total_tokens"] - svt["total_tokens"],
+            "images_saved_by_svt": video["images"] - svt["images"],
+            "latency_s_saved_by_svt": round(video["wall_s"] - svt["wall_s"], 3),
+        },
+    }
+
+
+def flatten_csv(record: dict[str, Any]) -> dict[str, Any]:
+    row = {
+        "question_id": record["question_id"],
+        "video_id": record["video_id"],
+        "question": record["question"],
+        "gold_answer": record["gold_answer"],
+    }
+    for mode in ("svt", "video_only"):
+        metrics = record[mode]
+        for key in (
+            "answer", "exact_match", "relaxed_match", "stop", "steps", "llm_calls",
+            "tool_errors", "prompt_tokens", "completion_tokens", "total_tokens", "images",
+            "llm_latency_s", "wall_s", "error",
+        ):
+            row[f"{mode}_{key}"] = metrics.get(key)
+    row.update(record["difference"])
+    return row
+
+
+def summarize(records: list[dict[str, Any]], config: dict[str, Any], wall_s: float) -> dict:
+    def mean(mode: str, key: str) -> float:
+        return round(
+            sum(float(record[mode].get(key, 0) or 0) for record in records)
+            / max(len(records), 1),
+            3,
+        )
+
+    def delta_mean(key: str) -> float:
+        return round(
+            sum(float(record["difference"].get(key, 0) or 0) for record in records)
+            / max(len(records), 1),
+            3,
+        )
+
+    return {
+        "config": config,
+        "questions_completed": len(records),
+        "videos_completed": len({record["video_id"] for record in records}),
+        "svt": {
+            key: mean("svt", key)
+            for key in (
+                "exact_match", "relaxed_match", "total_tokens", "prompt_tokens",
+                "completion_tokens", "images", "llm_calls", "tool_errors", "wall_s",
+            )
+        },
+        "video_only": {
+            key: mean("video_only", key)
+            for key in (
+                "exact_match", "relaxed_match", "total_tokens", "prompt_tokens",
+                "completion_tokens", "images", "llm_calls", "tool_errors", "wall_s",
+            )
+        },
+        "mean_savings": {
+            key: delta_mean(key)
+            for key in ("tokens_saved_by_svt", "images_saved_by_svt", "latency_s_saved_by_svt")
+        },
+        "benchmark_wall_s": round(wall_s, 1),
+    }
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--question-file", type=Path,
+                        default=Path("data/agqa/questions/test_balanced.txt"))
+    parser.add_argument("--video-dir", type=Path, default=Path("data/agqa/videos"))
+    parser.add_argument("--svt-dir", type=Path, default=Path("data/agqa/svt"))
+    parser.add_argument("--max-videos", type=int, default=None,
+                        help="deterministically sample this many videos; omitted means all")
+    parser.add_argument("--questions-per-video", type=int, default=1)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--base-url", default="http://localhost:8000/v1")
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--thinking", choices=["off", "low", "medium", "xhigh"], default="off")
+    parser.add_argument("--prompt", choices=["zero", "fewshot"], default="fewshot")
+    parser.add_argument("--svt-system-prompt")
+    parser.add_argument("--video-system-prompt")
+    parser.add_argument("--max-steps", type=int, default=10)
+    parser.add_argument("--frames-per-clip", type=int, default=4)
+    parser.add_argument("--crop-side", type=int, default=448)
+    parser.add_argument("--out-dir", type=Path, default=Path("results/agqa_paired"))
+    parser.add_argument("--verbose", action="store_true",
+                        help="print the gold, SVT answer, video-only answer, and metrics")
+    args = parser.parse_args(argv)
+    if args.max_videos is not None and args.max_videos < 1:
+        parser.error("--max-videos must be at least 1")
+    if args.questions_per_video < 1:
+        parser.error("--questions-per-video must be at least 1")
+    return args
+
+
+def main(argv: list[str] | None = None) -> dict[str, Any]:
+    args = parse_args(argv)
+    started = time.monotonic()
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    traces_dir = args.out_dir / "traces"
+    traces_dir.mkdir(exist_ok=True)
+
+    config = {
+        "question_file": str(args.question_file.resolve()),
+        "video_dir": str(args.video_dir.resolve()),
+        "svt_dir": str(args.svt_dir.resolve()),
+        "max_videos": args.max_videos,
+        "questions_per_video": args.questions_per_video,
+        "seed": args.seed,
+        "model": args.model,
+        "thinking": args.thinking,
+        "prompt": args.prompt,
+        "svt_system_prompt": args.svt_system_prompt,
+        "video_system_prompt": args.video_system_prompt,
+        "max_steps": args.max_steps,
+        "frames_per_clip": args.frames_per_clip,
+        "crop_side": args.crop_side,
+    }
+    manifest_path = args.out_dir / "manifest.json"
+    if manifest_path.exists() and json.loads(manifest_path.read_text()) != config:
+        raise ValueError(
+            f"{args.out_dir} contains a different benchmark configuration; use another --out-dir"
+        )
+    manifest_path.write_text(json.dumps(config, indent=2))
+
+    files_available = eligible_video_ids(args.video_dir, args.svt_dir)
+    available = video_ids_with_questions(args.question_file, files_available)
+    selected = select_video_ids(available, args.seed, args.max_videos)
+    questions = sample_questions(
+        args.question_file, selected, args.questions_per_video, args.seed
+    )
+    if not questions:
+        raise ValueError("no AGQA questions matched videos with both video and SVT files")
+
+    results_path = args.out_dir / "per_question.jsonl"
+    records: list[dict[str, Any]] = []
+    completed: set[str] = set()
+    if results_path.exists():
+        for line in results_path.read_text().splitlines():
+            if line.strip():
+                record = json.loads(line)
+                records.append(record)
+                completed.add(record["question_id"])
+
+    think = args.thinking != "off"
+    planner = OpenAIChat(
+        args.base_url,
+        args.model,
+        thinking=think,
+        reasoning_effort=args.thinking if think else None,
+    )
+    verifier = OpenAIChat(args.base_url, args.model, thinking=False, max_tokens=256)
+    svt_prompt = read_prompt(args.svt_system_prompt)
+    video_prompt = read_prompt(args.video_system_prompt)
+
+    print(
+        f"Eligible videos: {len(available)} | selected: {len(selected)} | "
+        f"questions: {len(questions)} | already complete: {len(completed)}"
+    )
+    with results_path.open("a", encoding="utf-8") as output:
+        for index, question in enumerate(questions, 1):
+            question_id = question["question_id"]
+            if question_id in completed:
+                continue
+            video_id = question["video_id"]
+            video_path = args.video_dir / f"{video_id}.mp4"
+            svt_path = args.svt_dir / f"{video_id}.svt.jsonl"
+            common = dict(
+                question=question["question"],
+                gold=question.get("answer"),
+                video_path=video_path,
+                svt_path=svt_path,
+                planner=planner,
+                verifier=verifier,
+                max_steps=args.max_steps,
+                prompt_variant=args.prompt,
+                frames_per_clip=args.frames_per_clip,
+                crop_side=args.crop_side,
+            )
+            svt_metrics, svt_result = run_mode(
+                "svt", system_prompt=svt_prompt, **common
+            )
+            video_metrics, video_result = run_mode(
+                "video_only", system_prompt=video_prompt, **common
+            )
+            record = paired_record(question, svt_metrics, video_metrics)
+            output.write(json.dumps(record) + "\n")
+            output.flush()
+            records.append(record)
+            completed.add(question_id)
+            if svt_result is not None:
+                (traces_dir / f"{question_id}.svt.json").write_text(
+                    json.dumps(svt_result.to_json(with_messages=True), indent=1)
+                )
+            if video_result is not None:
+                (traces_dir / f"{question_id}.video.json").write_text(
+                    json.dumps(video_result.to_json(with_messages=True), indent=1)
+                )
+            if args.verbose:
+                print(f"[{index}/{len(questions)}] {question_id}: {question['question']}")
+                print(f"  GOLD:  {question.get('answer')}")
+                print(
+                    f"  SVT:   {svt_metrics.get('answer')} | tokens={svt_metrics['total_tokens']} "
+                    f"images={svt_metrics['images']} wall={svt_metrics['wall_s']}s"
+                )
+                print(
+                    f"  VIDEO: {video_metrics.get('answer')} | tokens={video_metrics['total_tokens']} "
+                    f"images={video_metrics['images']} wall={video_metrics['wall_s']}s"
+                )
+            else:
+                print(f"[{index}/{len(questions)}] {question_id} complete")
+
+    csv_rows = [flatten_csv(record) for record in records]
+    if csv_rows:
+        with (args.out_dir / "per_question.csv").open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(csv_rows[0]))
+            writer.writeheader()
+            writer.writerows(csv_rows)
+    summary = summarize(records, config, time.monotonic() - started)
+    (args.out_dir / "summary.json").write_text(json.dumps(summary, indent=2))
+    print(json.dumps(summary, indent=2))
+    return summary
+
+
+if __name__ == "__main__":
+    main()

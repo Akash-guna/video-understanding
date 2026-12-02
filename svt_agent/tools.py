@@ -40,6 +40,28 @@ class ToolBox:
     # ---------- specs ----------
     def specs(self) -> list[dict]:
         tools = []
+        box_crop = {
+            "type": "object",
+            "properties": {
+                "box": {"type": "array", "items": {"type": "number"},
+                        "minItems": 4, "maxItems": 4},
+                "normalized": {"type": "boolean"},
+                "padding": {"type": "number", "minimum": 0, "maximum": 1},
+            },
+            "required": ["box"],
+        }
+        crop_variants = [box_crop]
+        if self.svt is not None:
+            crop_variants.insert(0, {
+                "type": "object",
+                "properties": {
+                    "entities": {"type": "array", "items": {"type": "string"},
+                                 "minItems": 1},
+                    "padding": {"type": "number", "minimum": 0, "maximum": 1},
+                },
+                "required": ["entities"],
+            })
+        crop_schema = {"oneOf": crop_variants}
         if self.svt is not None:
             entity_description = (
                 "List detector classes available in this trackerless video, including when "
@@ -92,19 +114,23 @@ class ToolBox:
                     "parameters": {"type": "object", "properties": {}}}},
                 {"type": "function", "function": {
                     "name": "inspect_frames",
-                    "description": "Visually inspect exact timestamps.",
+                    "description": "Visually inspect exact timestamps, optionally cropped by "
+                                   "SVT entities or a normalized/pixel box.",
                     "parameters": {"type": "object", "properties": {
                         "at": {"type": "array", "items": {"type": "number"},
                                "minItems": 1, "maxItems": 8},
-                        "ask": {"type": "string"}},
+                        "ask": {"type": "string"},
+                        "crop": crop_schema},
                         "required": ["at", "ask"]}}},
                 {"type": "function", "function": {
-                    "name": "inspect_interval", "description": "Inspect samples from a range.",
+                    "name": "inspect_interval", "description": "Inspect samples from a range, "
+                    "optionally cropped by SVT entities or a normalized/pixel box.",
                     "parameters": {"type": "object", "properties": {
                         "range": {"type": "array", "items": {"type": "number"},
                                   "minItems": 2, "maxItems": 2},
                         "n": {"type": "integer", "minimum": 1, "maximum": 8},
-                        "ask": {"type": "string"}},
+                        "ask": {"type": "string"},
+                        "crop": crop_schema},
                         "required": ["range", "ask"]}}},
             ]
         if self.enable_verify:
@@ -222,7 +248,7 @@ class ToolBox:
             msgs = [{"role": "system", "content": VERIFIER_SYSTEM},
                     {"role": "user", "content": content}]
             reply = self.verifier.chat(msgs)
-            self.cost.add("verifier", getattr(self.verifier, "model", "?"), reply, n_images=len(crops))
+            self._add_visual_cost("verifier", reply, crops)
             v = _parse_verdict(reply.content or "")
             verdicts.append({"at": [round(a / self.svt.fps, 2),
                                       round((b + 1) / self.svt.fps, 2)],
@@ -237,17 +263,20 @@ class ToolBox:
         return {"duration": round(info.duration_s, 3), "fps": round(info.fps, 3),
                 "size": [info.width, info.height]}
 
-    def inspect_frames(self, at: list[float], ask: str, **_) -> dict:
+    def inspect_frames(self, at: list[float], ask: str,
+                       crop: dict | None = None, **_) -> dict:
         if not at or len(at) > 8:
             return self._fail("bad_args", "inspect_frames", {"at": at},
                               "at must contain 1 to 8 timestamps")
         try:
             crops = frames_at_times(self.frames, [float(t) for t in at])
+            crops = self._apply_crop(crops, crop)
         except (TypeError, ValueError, IndexError) as e:
             return self._fail("execution", "inspect_frames", {"at": at}, str(e))
-        return self._inspect(crops, ask, "inspect_frames")
+        return self._inspect(crops, ask, "inspect_frames", crop_requested=crop is not None)
 
-    def inspect_interval(self, range: list[float], ask: str, n: int = 6, **_) -> dict:  # noqa: A002
+    def inspect_interval(self, range: list[float], ask: str, n: int = 6,
+                         crop: dict | None = None, **_) -> dict:  # noqa: A002
         assert self.frames is not None
         info = self.frames.info()
         if not isinstance(range, list) or len(range) != 2:
@@ -266,14 +295,114 @@ class ToolBox:
         timestamps = np.linspace(start_s, min(end_s, last_time), n).tolist()
         try:
             crops = frames_at_times(self.frames, timestamps)
+            crops = self._apply_crop(crops, crop)
         except (TypeError, ValueError, IndexError) as e:
             return self._fail("execution", "inspect_interval", {"start_s": start_s,
                               "end_s": end_s}, str(e))
         return self._inspect(crops, ask, "inspect_interval",
-                             interval_s=[round(start_s, 3), round(end_s, 3)])
+                             interval_s=[round(start_s, 3), round(end_s, 3)],
+                             crop_requested=crop is not None)
+
+    def _apply_crop(self, samples: list[Crop], spec: dict | None) -> list[Crop]:
+        if spec is None:
+            return samples
+        if not isinstance(spec, dict):
+            raise ValueError("crop must be an object")
+        has_entities, has_box = "entities" in spec, "box" in spec
+        if has_entities == has_box:
+            raise ValueError("crop needs exactly one of entities or box")
+        default_padding = 0.2 if has_entities else 0.0
+        padding = float(spec.get("padding", default_padding))
+        if not 0 <= padding <= 1:
+            raise ValueError("crop padding must be between 0 and 1")
+
+        entity_boxes: dict[str, np.ndarray] = {}
+        if has_entities:
+            if self.svt is None:
+                raise ValueError("entity crops require an SVT")
+            entities = spec["entities"]
+            if not isinstance(entities, list) or not entities or not all(
+                    isinstance(entity, str) and entity for entity in entities):
+                raise ValueError("crop entities must be a non-empty string list")
+            entity_boxes = {entity: self.svt.boxes_for(entity) for entity in entities}
+        else:
+            coordinates = spec["box"]
+            if not isinstance(coordinates, list) or len(coordinates) != 4:
+                raise ValueError("crop box must be [x1,y1,x2,y2]")
+            try:
+                explicit_box = [float(value) for value in coordinates]
+            except (TypeError, ValueError) as error:
+                raise ValueError("crop box values must be numbers") from error
+            if not all(np.isfinite(explicit_box)):
+                raise ValueError("crop box values must be finite")
+            normalized = spec.get("normalized", True)
+            if not isinstance(normalized, bool):
+                raise ValueError("crop normalized must be true or false")
+
+        prepared = []
+        for sample in samples:
+            width, height = sample.image.size
+            boxes = []
+            if has_entities:
+                assert self.svt is not None
+                frame = min(sample.frame, self.svt.n_frames - 1)
+                for values in entity_boxes.values():
+                    at_frame = values[frame]
+                    boxes.extend(at_frame[~np.isnan(at_frame[:, 0])].tolist())
+                if boxes:
+                    values = np.asarray(boxes, dtype=float)
+                    box = [values[:, 0].min(), values[:, 1].min(),
+                           values[:, 2].max(), values[:, 3].max()]
+                else:
+                    box = [0.0, 0.0, float(width), float(height)]
+            else:
+                box = list(explicit_box)
+                if normalized:
+                    if not all(0 <= value <= 1 for value in box):
+                        raise ValueError("normalized crop coordinates must be between 0 and 1")
+                    box = [box[0] * width, box[1] * height,
+                           box[2] * width, box[3] * height]
+            pixel_box = self._padded_box(box, width, height, padding)
+            full_box = (0, 0, width, height)
+            prepared.append(Crop(
+                sample.frame,
+                sample.time_s,
+                sample.image.crop(pixel_box),
+                source_box=pixel_box,
+                cropped=pixel_box != full_box,
+            ))
+        return prepared
+
+    @staticmethod
+    def _padded_box(box: list[float], width: int, height: int,
+                    padding: float) -> tuple[int, int, int, int]:
+        x1, y1, x2, y2 = box
+        if not 0 <= x1 < x2 <= width or not 0 <= y1 < y2 <= height:
+            raise ValueError(
+                f"crop must satisfy 0 <= x1 < x2 <= {width} and 0 <= y1 < y2 <= {height}"
+            )
+        pad_x, pad_y = (x2 - x1) * padding, (y2 - y1) * padding
+        return (
+            max(0, int(np.floor(x1 - pad_x))),
+            max(0, int(np.floor(y1 - pad_y))),
+            min(width, int(np.ceil(x2 + pad_x))),
+            min(height, int(np.ceil(y2 + pad_y))),
+        )
+
+    def _add_visual_cost(self, role: str, reply, crops: list[Crop]) -> None:
+        self.cost.add(
+            role,
+            getattr(self.verifier, "model", "?"),
+            reply,
+            n_images=len(crops),
+            full_frame_images=sum(not crop.cropped for crop in crops),
+            cropped_images=sum(crop.cropped for crop in crops),
+            image_pixels_sent=sum(crop.image.width * crop.image.height for crop in crops),
+        )
 
     def _inspect(self, crops: list[Crop], instruction: str, tool: str,
-                 interval_s: list[float] | None = None) -> dict:
+                 interval_s: list[float] | None = None,
+                 crop_requested: bool = False) -> dict:
         assert self.verifier is not None
         prepared = []
         for crop in crops:
@@ -282,7 +411,8 @@ class ToolBox:
             if scale < 1:
                 img = img.resize((max(1, int(img.width * scale)),
                                   max(1, int(img.height * scale))))
-            prepared.append(Crop(crop.frame, crop.time_s, img))
+            prepared.append(Crop(crop.frame, crop.time_s, img,
+                                 source_box=crop.source_box, cropped=crop.cropped))
         times = [c.time_s for c in prepared]
         content = [{"type": "text", "text": f"Frames at t = {', '.join(map(str, times))} s."}]
         content += [{"type": "image_url", "image_url": {"url": c.data_uri()}}
@@ -291,11 +421,21 @@ class ToolBox:
         msgs = [{"role": "system", "content": VIDEO_INSPECTOR_SYSTEM},
                 {"role": "user", "content": content}]
         reply = self.verifier.chat(msgs)
-        self.cost.add("inspector", getattr(self.verifier, "model", "?"), reply,
-                      n_images=len(prepared))
+        self._add_visual_cost("inspector", reply, prepared)
         parsed = _parse_observation(reply.content or "")
         out = {"answer": parsed["observation"], "at": parsed["relevant_times_s"],
                "confidence": parsed["confidence"]}
+        if crop_requested:
+            info = self.frames.info()
+            out["crops"] = []
+            for crop in prepared:
+                box = crop.source_box or (0, 0, info.width, info.height)
+                area = max(0, box[2] - box[0]) * max(0, box[3] - box[1])
+                out["crops"].append({
+                    "at": crop.time_s,
+                    "box": list(box),
+                    "ratio": round(area / (info.width * info.height), 4),
+                })
         self.video_inspections.append({"tool": tool, "ask": instruction,
                                        "sampled_at": times, "range": interval_s, **out})
         return out

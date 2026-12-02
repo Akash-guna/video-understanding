@@ -197,6 +197,7 @@ def compact_metrics(result: AgentResult, gold: Any, wall_s: float) -> dict[str, 
     roles = [value for value in summary.values() if isinstance(value, dict)]
     prompt_tokens = sum(int(role.get("prompt_tokens", 0)) for role in roles)
     completion_tokens = sum(int(role.get("completion_tokens", 0)) for role in roles)
+    images_sent = sum(int(role.get("images", 0)) for role in roles)
     return {
         "answer": result.answer,
         **answer_scores(result.answer, gold),
@@ -207,7 +208,10 @@ def compact_metrics(result: AgentResult, gold: Any, wall_s: float) -> dict[str, 
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "total_tokens": prompt_tokens + completion_tokens,
-        "images": sum(int(role.get("images", 0)) for role in roles),
+        "images_sent": images_sent,
+        "full_frame_images": sum(int(role.get("full_frame_images", 0)) for role in roles),
+        "cropped_images": sum(int(role.get("cropped_images", 0)) for role in roles),
+        "image_pixels_sent": sum(int(role.get("image_pixels_sent", 0)) for role in roles),
         "llm_latency_s": round(sum(float(role.get("latency_s", 0)) for role in roles), 3),
         "wall_s": round(wall_s, 3),
         "by_role": {key: value for key, value in summary.items() if isinstance(value, dict)},
@@ -223,7 +227,10 @@ def failed_metrics(error: Exception, wall_s: float) -> dict[str, Any]:
         "prompt_tokens": 0,
         "completion_tokens": 0,
         "total_tokens": 0,
-        "images": 0,
+        "images_sent": 0,
+        "full_frame_images": 0,
+        "cropped_images": 0,
+        "image_pixels_sent": 0,
         "llm_calls": 0,
         "tool_errors": 0,
         "llm_latency_s": 0,
@@ -291,7 +298,10 @@ def paired_record(question: dict[str, Any], svt: dict, video: dict) -> dict[str,
         "video_only": video,
         "difference": {
             "tokens_saved_by_svt": video["total_tokens"] - svt["total_tokens"],
-            "images_saved_by_svt": video["images"] - svt["images"],
+            "images_saved_by_svt": video["images_sent"] - svt["images_sent"],
+            "image_pixels_saved_by_svt": (
+                video["image_pixels_sent"] - svt["image_pixels_sent"]
+            ),
             "latency_s_saved_by_svt": round(video["wall_s"] - svt["wall_s"], 3),
         },
     }
@@ -308,7 +318,8 @@ def flatten_csv(record: dict[str, Any]) -> dict[str, Any]:
         metrics = record[mode]
         for key in (
             "answer", "exact_match", "relaxed_match", "stop", "steps", "llm_calls",
-            "tool_errors", "prompt_tokens", "completion_tokens", "total_tokens", "images",
+            "tool_errors", "prompt_tokens", "completion_tokens", "total_tokens",
+            "images_sent", "full_frame_images", "cropped_images", "image_pixels_sent",
             "llm_latency_s", "wall_s", "error",
         ):
             row[f"{mode}_{key}"] = metrics.get(key)
@@ -339,19 +350,24 @@ def summarize(records: list[dict[str, Any]], config: dict[str, Any], wall_s: flo
             key: mean("svt", key)
             for key in (
                 "exact_match", "relaxed_match", "total_tokens", "prompt_tokens",
-                "completion_tokens", "images", "llm_calls", "tool_errors", "wall_s",
+                "completion_tokens", "images_sent", "full_frame_images", "cropped_images",
+                "image_pixels_sent", "llm_calls", "tool_errors", "wall_s",
             )
         },
         "video_only": {
             key: mean("video_only", key)
             for key in (
                 "exact_match", "relaxed_match", "total_tokens", "prompt_tokens",
-                "completion_tokens", "images", "llm_calls", "tool_errors", "wall_s",
+                "completion_tokens", "images_sent", "full_frame_images", "cropped_images",
+                "image_pixels_sent", "llm_calls", "tool_errors", "wall_s",
             )
         },
         "mean_savings": {
             key: delta_mean(key)
-            for key in ("tokens_saved_by_svt", "images_saved_by_svt", "latency_s_saved_by_svt")
+            for key in (
+                "tokens_saved_by_svt", "images_saved_by_svt", "image_pixels_saved_by_svt",
+                "latency_s_saved_by_svt",
+            )
         },
         "benchmark_wall_s": round(wall_s, 1),
     }
@@ -495,11 +511,14 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                 print(f"  GOLD:  {question.get('answer')}")
                 print(
                     f"  SVT:   {svt_metrics.get('answer')} | tokens={svt_metrics['total_tokens']} "
-                    f"images={svt_metrics['images']} wall={svt_metrics['wall_s']}s"
+                    f"images={svt_metrics['images_sent']} "
+                    f"pixels={svt_metrics['image_pixels_sent']} wall={svt_metrics['wall_s']}s"
                 )
                 print(
                     f"  VIDEO: {video_metrics.get('answer')} | tokens={video_metrics['total_tokens']} "
-                    f"images={video_metrics['images']} wall={video_metrics['wall_s']}s"
+                    f"images={video_metrics['images_sent']} "
+                    f"pixels={video_metrics['image_pixels_sent']} "
+                    f"wall={video_metrics['wall_s']}s"
                 )
             else:
                 print(f"[{index}/{len(questions)}] {question_id} complete")

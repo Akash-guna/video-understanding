@@ -28,6 +28,9 @@ Optional overrides: "window", "min_duration", "merge_gap".
 You may inspect the video. get_video_info returns duration, fps and size.
 inspect_frames takes {"at":[times],"ask":"..."}.
 inspect_interval takes {"range":[start,end],"n":6,"ask":"..."}.
+Both accept an optional crop. Use {"entities":["person","bag"],"padding":0.2}
+when SVT boxes exist, or {"box":[x1,y1,x2,y2],"normalized":true} in either mode.
+Prefer a crop when the answer depends on a small region, hand, or object.
 Use as few images as possible. Inspect the best SVT candidate times directly rather than a broad
 range. Base visual claims only on returned observations.
 

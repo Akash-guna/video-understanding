@@ -147,6 +147,8 @@ class Crop:
     frame: int
     time_s: float
     image: object  # PIL.Image.Image
+    source_box: tuple[int, int, int, int] | None = None
+    cropped: bool = False
 
     def data_uri(self, quality: int = 85) -> str:
         buf = io.BytesIO()
@@ -172,7 +174,8 @@ def crop_clip(svt: SVT, frames: FrameSource, interval: tuple[int, int],
         allb = allb[~np.isnan(allb[:, 0])]
     else:
         allb = np.empty((0, 4))
-    if len(allb):
+    cropped = bool(len(allb))
+    if cropped:
         x1, y1 = allb[:, 0].min(), allb[:, 1].min()
         x2, y2 = allb[:, 2].max(), allb[:, 3].max()
         w, h = max(x2 - x1, min_side_px), max(y2 - y1, min_side_px)
@@ -184,9 +187,11 @@ def crop_clip(svt: SVT, frames: FrameSource, interval: tuple[int, int],
         box = (0, 0, svt.width, svt.height)
     out = []
     for fr in picks:
-        img = frames.get(int(fr)).crop(tuple(int(round(v)) for v in box))
+        pixel_box = tuple(int(round(v)) for v in box)
+        img = frames.get(int(fr)).crop(pixel_box)
         scale = max_side / max(img.size)
         if scale < 1:
             img = img.resize((max(1, int(img.width * scale)), max(1, int(img.height * scale))))
-        out.append(Crop(int(fr), round(fr / svt.fps, 2), img))
+        out.append(Crop(int(fr), round(fr / svt.fps, 2), img,
+                        source_box=pixel_box, cropped=cropped))
     return out

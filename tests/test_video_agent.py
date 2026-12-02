@@ -48,6 +48,31 @@ def test_video_only_agent_inspects_without_svt():
     assert "get_video_info" in seen_system[0]
     assert "query_svt" not in seen_system[0]
     assert result.cost["summary"]["inspector"]["images"] == 3
+    assert result.cost["summary"]["inspector"]["full_frame_images"] == 3
+    assert result.cost["summary"]["inspector"]["cropped_images"] == 0
+    assert result.cost["summary"]["inspector"]["image_pixels_sent"] == 3 * 64 * 48
+
+
+def test_video_only_explicit_crop_and_pixel_metrics():
+    cost = CostLog()
+    vision = ScriptedChat([Reply(json.dumps({
+        "observation": "A small object.",
+        "relevant_times_s": [1.0],
+        "confidence": 0.8,
+    }))], model="fake-vision")
+    box = ToolBox(None, cost, frames=FakeVideo(), verifier=vision)
+    out = box.call("inspect_frames", json.dumps({
+        "at": [1.0],
+        "ask": "What is visible?",
+        "crop": {"box": [0.25, 0.25, 0.75, 0.75], "normalized": True},
+    }))
+
+    assert out["crops"] == [{"at": 1.0, "box": [16, 12, 48, 36], "ratio": 0.25}]
+    summary = cost.summary()["inspector"]
+    assert summary["images"] == 1
+    assert summary["full_frame_images"] == 0
+    assert summary["cropped_images"] == 1
+    assert summary["image_pixels_sent"] == 32 * 24
 
 
 def test_video_only_tools_do_not_expose_svt_operations():

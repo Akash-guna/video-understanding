@@ -5,8 +5,13 @@ get_video_info returns the video duration, frame rate, and size.
 inspect_frames takes:
 {"at":[times],"ask":"question"}
 
+It optionally accepts a normalized crop:
+{"at":[times],"ask":"question","crop":{"box":[0.3,0.1,0.8,0.9],"normalized":true}}
+
 inspect_interval takes:
 {"range":[start,end],"n":6,"ask":"question"}
+
+Use a crop when the answer depends on a small visible region.
 
 Use as few images as possible. Start with a broad interval only when the question provides no temporal clue, then narrow the search.
 

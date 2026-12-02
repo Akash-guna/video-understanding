@@ -55,6 +55,9 @@ class CallRecord:
     n_images: int
     latency_s: float
     n_tool_calls: int
+    full_frame_images: int = 0
+    cropped_images: int = 0
+    image_pixels_sent: int = 0
 
 
 class CostLog:
@@ -62,9 +65,12 @@ class CostLog:
         self.calls: list[CallRecord] = []
         self.tool_errors: list[dict] = []
 
-    def add(self, role: str, model: str, reply: Reply, n_images: int = 0):
+    def add(self, role: str, model: str, reply: Reply, n_images: int = 0,
+            full_frame_images: int = 0, cropped_images: int = 0,
+            image_pixels_sent: int = 0):
         self.calls.append(CallRecord(role, model, reply.prompt_tokens, reply.completion_tokens,
-                                     n_images, round(reply.latency_s, 3), len(reply.tool_calls)))
+                                     n_images, round(reply.latency_s, 3), len(reply.tool_calls),
+                                     full_frame_images, cropped_images, image_pixels_sent))
 
     def summary(self) -> dict:
         out: dict = {"llm_calls": len(self.calls), "tool_errors": len(self.tool_errors)}
@@ -75,6 +81,9 @@ class CostLog:
                 "prompt_tokens": sum(c.prompt_tokens for c in cs),
                 "completion_tokens": sum(c.completion_tokens for c in cs),
                 "images": sum(c.n_images for c in cs),
+                "full_frame_images": sum(c.full_frame_images for c in cs),
+                "cropped_images": sum(c.cropped_images for c in cs),
+                "image_pixels_sent": sum(c.image_pixels_sent for c in cs),
                 "latency_s": round(sum(c.latency_s for c in cs), 2),
             }
         return out

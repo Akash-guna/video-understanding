@@ -157,6 +157,29 @@ def test_end_to_end_with_fake_models(svt):
     assert len(res.verifications[0]["verdicts"]) == 3
     s = res.cost["summary"]
     assert s["verifier"]["images"] == 12 and s["planner"]["calls"] == 4
+    assert s["verifier"]["cropped_images"] == 12
+    assert s["verifier"]["image_pixels_sent"] > 0
+
+
+def test_inspect_frames_can_crop_to_svt_entities(svt):
+    from svt_agent.llm import CostLog
+    from svt_agent.tools import ToolBox
+
+    cost = CostLog()
+    vision = ScriptedChat([Reply(json.dumps({
+        "observation": "The person is visible.",
+        "relevant_times_s": [0.0],
+        "confidence": 1.0,
+    }))], model="fake-vision")
+    box = ToolBox(svt, cost, frames=SyntheticFrames(svt), verifier=vision)
+    out = box.call("inspect_frames", json.dumps({
+        "at": [0.0],
+        "ask": "What is the person doing?",
+        "crop": {"entities": ["person_1"], "padding": 0.2},
+    }))
+
+    assert out["crops"][0]["ratio"] < 1
+    assert cost.summary()["inspector"]["cropped_images"] == 1
 
 
 def test_bad_tool_calls_are_returned_to_model(svt):

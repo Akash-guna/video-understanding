@@ -78,11 +78,20 @@ inspect_frames:
 
 {"at":[13.4,7.6],"ask":"What object does the person take?"}
 
+Optional entity crop:
+
+{"at":[13.4],"ask":"What object is in the hand?","crop":{"entities":["person","bag"],"padding":0.2}}
+
+Optional normalized box crop, available with or without SVT:
+
+{"at":[13.4],"ask":"What is in this region?","crop":{"box":[0.3,0.1,0.8,0.9],"normalized":true}}
+
 inspect_interval:
 
 {"range":[12,15],"n":4,"ask":"What happens?"}
 
-Use inspect_interval only when candidate timestamps are unavailable. Use as few images as possible.
+Use inspect_interval only when candidate timestamps are unavailable. Use crops for small relevant
+regions and use as few images as possible.
 
 Geometry retrieves candidates; visual inspection determines semantic actions, appearance, and context.
 

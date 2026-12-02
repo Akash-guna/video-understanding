@@ -7,6 +7,7 @@ __pycache__/
 *.py[cod]
 .venv/
 .pytest_cache/
+.env
 
 # Local outputs
 .DS_Store

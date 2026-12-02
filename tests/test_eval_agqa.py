@@ -1,11 +1,17 @@
 import json
+import sys
+from types import SimpleNamespace
 
 from svt_agent.eval_agqa import (
+    WANDB_TABLE_COLUMNS,
     answer_scores,
     iter_question_records,
+    log_to_wandb,
+    read_env_file,
     sample_questions,
     select_video_ids,
     video_ids_with_questions,
+    wandb_table_rows,
 )
 
 
@@ -55,3 +61,92 @@ def test_relaxed_answer_matching():
     }
     assert answer_scores("Yes, they did.", "yes")["relaxed_match"]
     assert not answer_scores("No, they did not.", "yes")["relaxed_match"]
+
+
+def test_reads_wandb_key_from_env_file(tmp_path):
+    path = tmp_path / ".env"
+    path.write_text(
+        "# local secrets\nexport WANDB_API_KEY='secret-key'\nWANDB_ENTITY=team-name\n"
+    )
+    assert read_env_file(path) == {
+        "WANDB_API_KEY": "secret-key",
+        "WANDB_ENTITY": "team-name",
+    }
+
+
+def test_builds_separate_wandb_rows():
+    records = [{
+        "question_id": "q1",
+        "video_id": "v1",
+        "question": "What happened?",
+        "gold_answer": "bag",
+        "svt": {"answer": "bag", "total_tokens": 10},
+        "video_only": {"answer": "shoe", "total_tokens": 20},
+    }]
+    svt_row = dict(zip(WANDB_TABLE_COLUMNS, wandb_table_rows(records, "svt")[0]))
+    video_row = dict(
+        zip(WANDB_TABLE_COLUMNS, wandb_table_rows(records, "video_only")[0])
+    )
+    assert svt_row["answer"] == "bag"
+    assert svt_row["total_tokens"] == 10
+    assert video_row["answer"] == "shoe"
+    assert video_row["total_tokens"] == 20
+
+
+def test_logs_two_wandb_tables_and_reuses_run_id(tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text("WANDB_API_KEY=test-key\n")
+    records = [{
+        "question_id": "q1", "video_id": "v1", "question": "Q?",
+        "gold_answer": "yes", "svt": {"answer": "yes"},
+        "video_only": {"answer": "no"},
+    }]
+    summary = {
+        "config": {"seed": 42}, "questions_completed": 1, "videos_completed": 1,
+        "svt": {"total_tokens": 10}, "video_only": {"total_tokens": 20},
+        "mean_savings": {"tokens_saved_by_svt": 10}, "benchmark_wall_s": 1.5,
+    }
+    calls = {"login": [], "init": [], "logs": [], "artifacts": [], "finished": 0}
+
+    class FakeRun:
+        id = "stable-id"
+        url = "https://wandb.example/run/stable-id"
+
+        def log(self, value):
+            calls["logs"].append(value)
+
+        def log_artifact(self, artifact):
+            calls["artifacts"].append(artifact)
+
+        def finish(self):
+            calls["finished"] += 1
+
+    class FakeArtifact:
+        def __init__(self, name, type):
+            self.name, self.type, self.directory = name, type, None
+
+        def add_dir(self, directory):
+            self.directory = directory
+
+    fake_wandb = SimpleNamespace(
+        login=lambda **kwargs: calls["login"].append(kwargs),
+        init=lambda **kwargs: calls["init"].append(kwargs) or FakeRun(),
+        Table=lambda **kwargs: kwargs,
+        Artifact=FakeArtifact,
+        util=SimpleNamespace(generate_id=lambda: "stable-id"),
+    )
+    monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
+    monkeypatch.delenv("WANDB_API_KEY", raising=False)
+
+    url = log_to_wandb(
+        records, summary, tmp_path, project="svt-rag", entity=None,
+        run_name="test", env_file=env_file,
+    )
+
+    assert url == "https://wandb.example/run/stable-id"
+    assert calls["login"] == [{"key": "test-key"}]
+    assert calls["init"][0]["id"] == "stable-id"
+    assert calls["init"][0]["resume"] == "allow"
+    assert {"svt_results", "video_only_results"} <= calls["logs"][0].keys()
+    assert calls["finished"] == 1
+    assert (tmp_path / ".wandb_run_id").read_text() == "stable-id"

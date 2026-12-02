@@ -33,6 +33,13 @@ if ! $CT exec "$SIF" python3 -c "import av" >/dev/null 2>&1; then
 fi
 $CT exec "$SIF" python3 -c "import av; print('PyAV', av.__version__)"
 
+# Optional paired-evaluation dashboard support. The evaluator imports this only
+# when --wandb-project is supplied.
+if ! $CT exec "$SIF" python3 -c "import wandb" >/dev/null 2>&1; then
+  echo "installing Weights & Biases evaluation logging"
+  $CT exec "$SIF" python3 -m pip install --user "wandb>=0.18"
+fi
+
 # 2) weights (compute nodes run with HF_HUB_OFFLINE=1, so download here)
 KEYS=("qwen35-4b" "qwen35-9b" "$@")
 for key in "${KEYS[@]}"; do

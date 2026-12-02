@@ -429,3 +429,24 @@ SVT, and question in the selected AGQA split. The result directory contains
 `per_question.jsonl`, a flat `per_question.csv`, `summary.json`, the immutable
 run configuration in `manifest.json`, and full traces under `traces/`. Rerunning
 the same command resumes by skipping completed questions.
+
+To also publish separate `svt_results` and `video_only_results` tables to
+Weights & Biases, create an ignored `.env` file in the repository root:
+
+```bash
+WANDB_API_KEY=your_api_key
+# Optional:
+WANDB_ENTITY=your_username_or_team
+```
+
+Then add these arguments to the evaluation command:
+
+```bash
+  --wandb-project svt-rag \
+  --wandb-run-name agqa-seed42-n25
+```
+
+The run also logs summary metrics and uploads the local evaluation directory,
+including its manifest and traces, as a W&B artifact. Omit `--wandb-project`
+to keep the evaluation entirely local. A stable W&B run ID is stored inside the
+result directory, so rerunning a resumable evaluation updates the same W&B run.

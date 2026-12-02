@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import random
 import re
 import string
@@ -28,6 +29,15 @@ from .agent import AgentResult, run_agent
 from .frames import VideoFrames
 from .llm import OpenAIChat
 from .svt import SVT
+
+
+WANDB_TABLE_COLUMNS = [
+    "question_id", "video_id", "question", "gold_answer", "answer",
+    "exact_match", "relaxed_match", "stop", "steps", "llm_calls",
+    "tool_errors", "prompt_tokens", "completion_tokens", "total_tokens",
+    "images_sent", "full_frame_images", "cropped_images", "image_pixels_sent",
+    "llm_latency_s", "wall_s", "error",
+]
 
 
 class _JSONStream:
@@ -327,6 +337,123 @@ def flatten_csv(record: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
+def read_env_file(path: Path) -> dict[str, str]:
+    """Read simple KEY=VALUE entries without adding another runtime dependency."""
+
+    if not path.exists():
+        return {}
+    values: dict[str, str] = {}
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        values[key] = value
+    return values
+
+
+def wandb_table_rows(records: list[dict[str, Any]], mode: str) -> list[list[Any]]:
+    """Build one compact W&B table for either SVT or video-only results."""
+
+    rows: list[list[Any]] = []
+    for record in records:
+        metrics = record[mode]
+        values = {
+            "question_id": record["question_id"],
+            "video_id": record["video_id"],
+            "question": record["question"],
+            "gold_answer": record["gold_answer"],
+            **metrics,
+        }
+        rows.append([values.get(column) for column in WANDB_TABLE_COLUMNS])
+    return rows
+
+
+def _scalar_summary(summary: dict[str, Any]) -> dict[str, int | float | str | bool]:
+    flattened: dict[str, int | float | str | bool] = {}
+
+    def visit(prefix: str, value: Any) -> None:
+        if isinstance(value, dict):
+            for key, nested in value.items():
+                visit(f"{prefix}/{key}" if prefix else key, nested)
+        elif isinstance(value, (str, int, float, bool)) or value is None:
+            if value is not None:
+                flattened[prefix] = value
+
+    for key in ("questions_completed", "videos_completed", "svt", "video_only",
+                "mean_savings", "benchmark_wall_s"):
+        visit(key, summary.get(key))
+    return flattened
+
+
+def log_to_wandb(
+    records: list[dict[str, Any]],
+    summary: dict[str, Any],
+    out_dir: Path,
+    *,
+    project: str,
+    entity: str | None,
+    run_name: str | None,
+    env_file: Path,
+) -> str:
+    """Upload paired result tables, summaries, and local outputs to W&B."""
+
+    env_values = read_env_file(env_file)
+    api_key = os.environ.get("WANDB_API_KEY") or env_values.get("WANDB_API_KEY")
+    if not api_key:
+        raise ValueError(f"WANDB_API_KEY is missing from the environment and {env_file}")
+    try:
+        import wandb
+    except ImportError as error:
+        raise RuntimeError(
+            "W&B logging requires the 'wandb' package; rerun hpc/setup.sh or install wandb"
+        ) from error
+
+    entity = entity or os.environ.get("WANDB_ENTITY") or env_values.get("WANDB_ENTITY")
+    run_name = run_name or os.environ.get("WANDB_RUN_NAME") or env_values.get("WANDB_RUN_NAME")
+    wandb.login(key=api_key)
+    run_id_path = out_dir / ".wandb_run_id"
+    if run_id_path.exists():
+        run_id = run_id_path.read_text(encoding="utf-8").strip()
+    else:
+        run_id = wandb.util.generate_id()
+        run_id_path.write_text(run_id, encoding="utf-8")
+    run = wandb.init(
+        project=project,
+        entity=entity,
+        name=run_name,
+        id=run_id,
+        resume="allow",
+        config=summary["config"],
+    )
+    try:
+        run.log({
+            "svt_results": wandb.Table(
+                columns=WANDB_TABLE_COLUMNS,
+                data=wandb_table_rows(records, "svt"),
+            ),
+            "video_only_results": wandb.Table(
+                columns=WANDB_TABLE_COLUMNS,
+                data=wandb_table_rows(records, "video_only"),
+            ),
+            **_scalar_summary(summary),
+        })
+        artifact = wandb.Artifact(f"agqa-evaluation-{run.id}", type="evaluation")
+        artifact.add_dir(str(out_dir))
+        run.log_artifact(artifact)
+        return run.url
+    finally:
+        run.finish()
+
+
 def summarize(records: list[dict[str, Any]], config: dict[str, Any], wall_s: float) -> dict:
     def mean(mode: str, key: str) -> float:
         return round(
@@ -393,6 +520,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--frames-per-clip", type=int, default=4)
     parser.add_argument("--crop-side", type=int, default=448)
     parser.add_argument("--out-dir", type=Path, default=Path("results/agqa_paired"))
+    parser.add_argument("--wandb-project",
+                        help="upload two result tables and outputs to this W&B project")
+    parser.add_argument("--wandb-entity", help="optional W&B team or username")
+    parser.add_argument("--wandb-run-name", help="optional W&B run name")
+    parser.add_argument("--env-file", type=Path, default=Path(".env"),
+                        help="file containing WANDB_API_KEY (default: .env)")
     parser.add_argument("--verbose", action="store_true",
                         help="print the gold, SVT answer, video-only answer, and metrics")
     args = parser.parse_args(argv)
@@ -532,6 +665,17 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     summary = summarize(records, config, time.monotonic() - started)
     (args.out_dir / "summary.json").write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary, indent=2))
+    if args.wandb_project:
+        url = log_to_wandb(
+            records,
+            summary,
+            args.out_dir,
+            project=args.wandb_project,
+            entity=args.wandb_entity,
+            run_name=args.wandb_run_name,
+            env_file=args.env_file,
+        )
+        print(f"W&B run: {url}")
     return summary
 
 

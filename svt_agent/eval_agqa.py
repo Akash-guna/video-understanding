@@ -32,8 +32,8 @@ from .svt import SVT
 
 
 WANDB_TABLE_COLUMNS = [
-    "question_id", "video_id", "question", "gold_answer", "answer",
-    "exact_match", "relaxed_match", "stop", "steps", "llm_calls",
+    "question_id", "video_id", "question", "gold_answer", "raw_answer",
+    "predicted_answer", "correct", "legacy_relaxed_match", "stop", "steps", "llm_calls",
     "tool_errors", "prompt_tokens", "completion_tokens", "total_tokens",
     "images_sent", "full_frame_images", "cropped_images", "image_pixels_sent",
     "llm_latency_s", "wall_s", "error",
@@ -183,6 +183,62 @@ def sample_questions(
     return [question for video_id in video_ids for question in samples.get(video_id, [])]
 
 
+def build_answer_vocabulary(training_question_file: Path) -> dict[str, list[str]]:
+    """Build canonical label groups exclusively from AGQA training answers."""
+
+    groups: dict[str, set[str]] = defaultdict(set)
+    for _, record in iter_question_records(training_question_file):
+        answer = str(record.get("answer", "")).strip()
+        answer_type = str(record.get("ans_type", "open")).strip().lower()
+        semantic = str(record.get("semantic", "")).strip().lower()
+        if not answer:
+            continue
+        groups[answer_type].add(answer)
+        if semantic:
+            groups[f"{answer_type}:{semantic}"].add(answer)
+    vocabulary = {key: sorted(values) for key, values in sorted(groups.items())}
+    if not vocabulary:
+        raise ValueError(f"no answer labels found in {training_question_file}")
+    return vocabulary
+
+
+def load_answer_vocabulary(
+    vocabulary_file: Path, training_question_file: Path
+) -> dict[str, list[str]]:
+    """Load a cached training vocabulary, creating it on first use."""
+
+    if vocabulary_file.exists():
+        payload = json.loads(vocabulary_file.read_text(encoding="utf-8"))
+        groups = payload.get("groups", payload)
+        if not isinstance(groups, dict) or not groups:
+            raise ValueError(f"invalid answer vocabulary: {vocabulary_file}")
+        return {str(key): [str(value) for value in values]
+                for key, values in groups.items()}
+    vocabulary = build_answer_vocabulary(training_question_file)
+    vocabulary_file.parent.mkdir(parents=True, exist_ok=True)
+    vocabulary_file.write_text(json.dumps({
+        "version": 1,
+        "source": str(training_question_file.resolve()),
+        "groups": vocabulary,
+    }, indent=2), encoding="utf-8")
+    return vocabulary
+
+
+def answer_choices_for_question(
+    vocabulary: dict[str, list[str]], question: dict[str, Any]
+) -> list[str]:
+    answer_type = str(question.get("ans_type", "open")).strip().lower()
+    semantic = str(question.get("semantic", "")).strip().lower()
+    choices = vocabulary.get(f"{answer_type}:{semantic}") if semantic else None
+    choices = choices or vocabulary.get(answer_type)
+    if not choices:
+        raise ValueError(
+            f"no training answer vocabulary for ans_type={answer_type!r}, "
+            f"semantic={semantic!r}"
+        )
+    return choices
+
+
 def normalize_answer(value: Any) -> str:
     text = str(value or "").lower().translate(str.maketrans("", "", string.punctuation))
     return " ".join(word for word in text.split() if word not in {"a", "an", "the"})
@@ -191,7 +247,7 @@ def normalize_answer(value: Any) -> str:
 def answer_scores(prediction: str | None, gold: Any) -> dict[str, bool]:
     predicted = normalize_answer(prediction)
     expected = normalize_answer(gold)
-    exact = bool(expected) and predicted == expected
+    exact = prediction is not None and str(prediction).strip() == str(gold).strip()
     if expected in {"yes", "no"}:
         match = re.match(r"^\s*(yes|no)\b", str(prediction or ""), re.I)
         relaxed = bool(match and match.group(1).lower() == expected)
@@ -208,9 +264,15 @@ def compact_metrics(result: AgentResult, gold: Any, wall_s: float) -> dict[str, 
     prompt_tokens = sum(int(role.get("prompt_tokens", 0)) for role in roles)
     completion_tokens = sum(int(role.get("completion_tokens", 0)) for role in roles)
     images_sent = sum(int(role.get("images", 0)) for role in roles)
+    scores = answer_scores(result.answer, gold)
     return {
         "answer": result.answer,
-        **answer_scores(result.answer, gold),
+        "raw_answer": result.raw_answer,
+        "predicted_answer": result.answer,
+        "correct": scores["exact_match"],
+        "exact_match": scores["exact_match"],
+        "legacy_relaxed_match": scores["relaxed_match"],
+        "relaxed_match": scores["relaxed_match"],
         "stop": result.stop_reason,
         "steps": result.steps,
         "llm_calls": summary.get("llm_calls", 0),
@@ -231,7 +293,11 @@ def compact_metrics(result: AgentResult, gold: Any, wall_s: float) -> dict[str, 
 def failed_metrics(error: Exception, wall_s: float) -> dict[str, Any]:
     return {
         "answer": None,
+        "raw_answer": None,
+        "predicted_answer": None,
+        "correct": False,
         "exact_match": False,
+        "legacy_relaxed_match": False,
         "relaxed_match": False,
         "error": repr(error)[:1000],
         "prompt_tokens": 0,
@@ -246,6 +312,10 @@ def failed_metrics(error: Exception, wall_s: float) -> dict[str, Any]:
         "llm_latency_s": 0,
         "wall_s": round(wall_s, 3),
     }
+
+
+def match_label(metrics: dict[str, Any]) -> str:
+    return "exact" if metrics.get("correct", metrics.get("exact_match")) else "no_match"
 
 
 def read_prompt(path: str | None) -> str | None:
@@ -271,6 +341,7 @@ def run_mode(
     prompt_variant: str,
     frames_per_clip: int,
     crop_side: int,
+    answer_choices: list[str],
 ) -> tuple[dict[str, Any], AgentResult | None]:
     started = time.monotonic()
     try:
@@ -287,6 +358,7 @@ def run_mode(
             frames_per_clip=frames_per_clip,
             crop_side=crop_side,
             system_prompt=system_prompt,
+            answer_choices=answer_choices,
         )
         return compact_metrics(result, gold, time.monotonic() - started), result
     except Exception as error:  # one failed sample must not stop a long benchmark
@@ -307,6 +379,7 @@ def paired_record(question: dict[str, Any], svt: dict, video: dict) -> dict[str,
         "svt": svt,
         "video_only": video,
         "difference": {
+            "correctness_gain_by_svt": int(bool(svt["correct"])) - int(bool(video["correct"])),
             "tokens_saved_by_svt": video["total_tokens"] - svt["total_tokens"],
             "images_saved_by_svt": video["images_sent"] - svt["images_sent"],
             "image_pixels_saved_by_svt": (
@@ -327,7 +400,8 @@ def flatten_csv(record: dict[str, Any]) -> dict[str, Any]:
     for mode in ("svt", "video_only"):
         metrics = record[mode]
         for key in (
-            "answer", "exact_match", "relaxed_match", "stop", "steps", "llm_calls",
+            "raw_answer", "predicted_answer", "correct", "exact_match",
+            "legacy_relaxed_match", "stop", "steps", "llm_calls",
             "tool_errors", "prompt_tokens", "completion_tokens", "total_tokens",
             "images_sent", "full_frame_images", "cropped_images", "image_pixels_sent",
             "llm_latency_s", "wall_s", "error",
@@ -389,7 +463,7 @@ def _scalar_summary(summary: dict[str, Any]) -> dict[str, int | float | str | bo
                 flattened[prefix] = value
 
     for key in ("questions_completed", "videos_completed", "svt", "video_only",
-                "mean_savings", "benchmark_wall_s"):
+                "accuracy_gain_by_svt", "mean_savings", "benchmark_wall_s"):
         visit(key, summary.get(key))
     return flattened
 
@@ -474,21 +548,30 @@ def summarize(records: list[dict[str, Any]], config: dict[str, Any], wall_s: flo
         "questions_completed": len(records),
         "videos_completed": len({record["video_id"] for record in records}),
         "svt": {
-            key: mean("svt", key)
+            **{
+                "accuracy": mean("svt", "correct"),
+                "legacy_relaxed_accuracy": mean("svt", "legacy_relaxed_match"),
+            },
+            **{key: mean("svt", key)
             for key in (
-                "exact_match", "relaxed_match", "total_tokens", "prompt_tokens",
+                "total_tokens", "prompt_tokens",
                 "completion_tokens", "images_sent", "full_frame_images", "cropped_images",
                 "image_pixels_sent", "llm_calls", "tool_errors", "wall_s",
-            )
+            )}
         },
         "video_only": {
-            key: mean("video_only", key)
+            **{
+                "accuracy": mean("video_only", "correct"),
+                "legacy_relaxed_accuracy": mean("video_only", "legacy_relaxed_match"),
+            },
+            **{key: mean("video_only", key)
             for key in (
-                "exact_match", "relaxed_match", "total_tokens", "prompt_tokens",
+                "total_tokens", "prompt_tokens",
                 "completion_tokens", "images_sent", "full_frame_images", "cropped_images",
                 "image_pixels_sent", "llm_calls", "tool_errors", "wall_s",
-            )
+            )}
         },
+        "accuracy_gain_by_svt": delta_mean("correctness_gain_by_svt"),
         "mean_savings": {
             key: delta_mean(key)
             for key in (
@@ -504,6 +587,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--question-file", type=Path,
                         default=Path("data/agqa/questions/test_balanced.txt"))
+    parser.add_argument("--train-question-file", type=Path,
+                        default=Path("data/agqa/questions/train_balanced.txt"),
+                        help="training split used only to construct the answer vocabulary")
+    parser.add_argument("--answer-vocab-file", type=Path,
+                        default=Path("data/agqa/questions/answer_vocabulary.json"),
+                        help="cached canonical answer vocabulary built from training answers")
     parser.add_argument("--video-dir", type=Path, default=Path("data/agqa/videos"))
     parser.add_argument("--svt-dir", type=Path, default=Path("data/agqa/svt"))
     parser.add_argument("--max-videos", type=int, default=None,
@@ -544,7 +633,10 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     traces_dir.mkdir(exist_ok=True)
 
     config = {
+        "answer_protocol": "training_vocabulary_submit_answer_v1",
         "question_file": str(args.question_file.resolve()),
+        "train_question_file": str(args.train_question_file.resolve()),
+        "answer_vocab_file": str(args.answer_vocab_file.resolve()),
         "video_dir": str(args.video_dir.resolve()),
         "svt_dir": str(args.svt_dir.resolve()),
         "max_videos": args.max_videos,
@@ -574,6 +666,13 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     )
     if not questions:
         raise ValueError("no AGQA questions matched videos with both video and SVT files")
+    answer_vocabulary = load_answer_vocabulary(
+        args.answer_vocab_file, args.train_question_file
+    )
+    (args.out_dir / "answer_vocabulary.json").write_text(json.dumps({
+        "source": str(args.train_question_file.resolve()),
+        "groups": answer_vocabulary,
+    }, indent=2), encoding="utf-8")
 
     results_path = args.out_dir / "per_question.jsonl"
     records: list[dict[str, Any]] = []
@@ -608,9 +707,16 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             video_id = question["video_id"]
             video_path = args.video_dir / f"{video_id}.mp4"
             svt_path = args.svt_dir / f"{video_id}.svt.jsonl"
+            answer_choices = answer_choices_for_question(answer_vocabulary, question)
+            gold_answer = str(question.get("answer", "")).strip()
+            if gold_answer not in answer_choices:
+                raise ValueError(
+                    f"gold label {gold_answer!r} for {question_id} is absent from its "
+                    "training-derived answer vocabulary"
+                )
             common = dict(
                 question=question["question"],
-                gold=question.get("answer"),
+                gold=gold_answer,
                 video_path=video_path,
                 svt_path=svt_path,
                 planner=planner,
@@ -619,6 +725,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                 prompt_variant=args.prompt,
                 frames_per_clip=args.frames_per_clip,
                 crop_side=args.crop_side,
+                answer_choices=answer_choices,
             )
             svt_metrics, svt_result = run_mode(
                 "svt", system_prompt=svt_prompt, **common
@@ -643,12 +750,16 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                 print(f"[{index}/{len(questions)}] {question_id}: {question['question']}")
                 print(f"  GOLD:  {question.get('answer')}")
                 print(
-                    f"  SVT:   {svt_metrics.get('answer')} | tokens={svt_metrics['total_tokens']} "
+                    f"  SVT:   {svt_metrics.get('predicted_answer')} | "
+                    f"tokens={svt_metrics['total_tokens']} "
+                    f"match={match_label(svt_metrics)} "
                     f"images={svt_metrics['images_sent']} "
                     f"pixels={svt_metrics['image_pixels_sent']} wall={svt_metrics['wall_s']}s"
                 )
                 print(
-                    f"  VIDEO: {video_metrics.get('answer')} | tokens={video_metrics['total_tokens']} "
+                    f"  VIDEO: {video_metrics.get('predicted_answer')} | "
+                    f"tokens={video_metrics['total_tokens']} "
+                    f"match={match_label(video_metrics)} "
                     f"images={video_metrics['images_sent']} "
                     f"pixels={video_metrics['image_pixels_sent']} "
                     f"wall={video_metrics['wall_s']}s"

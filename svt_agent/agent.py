@@ -23,6 +23,7 @@ class AgentResult:
     video_inspections: list[dict]
     cost: dict
     messages: list[dict] = field(default_factory=list)
+    raw_answer: str | None = None
 
     def to_json(self, with_messages: bool = False) -> dict:
         d = {k: v for k, v in self.__dict__.items() if k != "messages"}
@@ -35,22 +36,32 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
               frames: FrameSource | None = None,
               prompt_variant: str = "fewshot", verify: bool = True, max_steps: int = 8,
               keep_reasoning: bool = True, frames_per_clip: int = 4,
-              crop_side: int = 448, system_prompt: str | None = None) -> AgentResult:
+              crop_side: int = 448, system_prompt: str | None = None,
+              answer_choices: list[str] | None = None) -> AgentResult:
     cost = CostLog()
     tb = ToolBox(svt, cost, frames=frames, verifier=verifier, enable_verify=verify,
                  frames_per_clip=frames_per_clip, crop_side=crop_side)
     if svt is None and not tb.enable_video:
         raise ValueError("agent needs an SVT or enabled video inspection tools")
+    system = system_prompt or planner_system(
+        prompt_variant, verify=tb.enable_verify, has_svt=svt is not None,
+        has_video=tb.enable_video, svt_mode=svt.mode if svt is not None else "class",
+    )
+    if answer_choices:
+        system += (
+            "\n\nFor the final answer, you MUST call submit_answer exactly once. "
+            "Select the single canonical label that best answers the question. "
+            "Do not finish with a plain-text answer."
+        )
     msgs: list[dict] = [
-        {"role": "system", "content": system_prompt or planner_system(
-             prompt_variant, verify=tb.enable_verify, has_svt=svt is not None,
-             has_video=tb.enable_video, svt_mode=svt.mode if svt is not None else "class",
-         )},
+        {"role": "system", "content": system},
         {"role": "user", "content": question},
     ]
     tools = tb.specs()
+    if answer_choices:
+        tools.append(_submit_answer_spec(answer_choices))
     tool_names = [t["function"]["name"] for t in tools]
-    answer, stop = None, "max_steps"
+    answer, raw_answer, stop = None, None, "max_steps"
     step = 0
     for step in range(1, max_steps + 1):
         reply = planner.chat(msgs, tools)
@@ -65,16 +76,82 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
                                          "arguments": text[:500], "error": "no tool_calls parsed"})
                 stop = "unparsed_tool_call"
             else:
-                answer, stop = text.strip(), "answered"
+                raw_answer = text.strip()
+                if answer_choices:
+                    cost.tool_errors.append({
+                        "kind": "missing_submit_answer", "tool": "submit_answer",
+                        "arguments": raw_answer[:500],
+                        "error": "final answer must use submit_answer",
+                    })
+                    stop = "missing_submit_answer"
+                    if step < max_steps:
+                        msgs.append({
+                            "role": "user",
+                            "content": "Submit one allowed label using submit_answer now.",
+                        })
+                        continue
+                else:
+                    answer, stop = raw_answer, "answered"
             break
+        submitted = False
         for tc in reply.tool_calls:
+            if tc.name == "submit_answer" and answer_choices:
+                raw_answer, answer, error = _parse_submitted_answer(
+                    tc.arguments, answer_choices
+                )
+                if error:
+                    cost.tool_errors.append({
+                        "kind": "invalid_answer", "tool": tc.name,
+                        "arguments": tc.arguments, "error": error,
+                    })
+                    out = {"error": error}
+                else:
+                    out = {"accepted": True, "answer": answer}
+                    stop, submitted = "answered", True
+                msgs.append({"role": "tool", "tool_call_id": tc.id,
+                             "content": json.dumps(out)})
+                if submitted:
+                    break
+                continue
             out = tb.call(tc.name, tc.arguments)
             msgs.append({"role": "tool", "tool_call_id": tc.id, "content": json.dumps(out)})
+        if submitted:
+            break
     return AgentResult(
         question=question, answer=answer, steps=step, stop_reason=stop,
         queries=tb.queries, verifications=tb.verifications,
         video_inspections=tb.video_inspections, cost=cost.to_json(), messages=msgs,
+        raw_answer=raw_answer,
     )
+
+
+def _submit_answer_spec(answer_choices: list[str]) -> dict:
+    return {"type": "function", "function": {
+        "name": "submit_answer",
+        "description": "Submit one canonical answer label and end the task.",
+        "parameters": {
+            "type": "object",
+            "properties": {"answer": {"type": "string", "enum": answer_choices}},
+            "required": ["answer"],
+            "additionalProperties": False,
+        },
+    }}
+
+
+def _parse_submitted_answer(
+    arguments: str, answer_choices: list[str]
+) -> tuple[str | None, str | None, str | None]:
+    try:
+        args = json.loads(arguments)
+    except json.JSONDecodeError as error:
+        return None, None, f"submit_answer arguments are not valid JSON: {error}"
+    if not isinstance(args, dict) or not isinstance(args.get("answer"), str):
+        return None, None, "submit_answer requires one string field named 'answer'"
+    raw = args["answer"].strip()
+    canonical = {choice.casefold(): choice for choice in answer_choices}.get(raw.casefold())
+    if canonical is None:
+        return raw, None, f"answer must be one of: {answer_choices}"
+    return raw, canonical, None
 
 
 def _strip_images(msgs: list[dict]) -> list[dict]:

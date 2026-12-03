@@ -211,6 +211,50 @@ def test_unparsed_tool_call_is_flagged(svt):
     assert res.stop_reason == "unparsed_tool_call"
 
 
+def test_submit_answer_is_terminal_and_canonical(svt):
+    seen_tools = []
+
+    def planner(messages, tools):
+        seen_tools.extend(tool["function"]["name"] for tool in tools)
+        return Reply(None, [ToolCall(
+            "answer-1", "submit_answer", json.dumps({"answer": "Bag"})
+        )])
+
+    result = run_agent(
+        "What did they take?", svt, ScriptedChat(planner), verify=False,
+        answer_choices=["bag", "shoe"],
+    )
+    assert result.answer == "bag"
+    assert result.raw_answer == "Bag"
+    assert result.stop_reason == "answered"
+    assert result.steps == 1
+    assert "submit_answer" in seen_tools
+
+
+def test_plain_text_answer_is_rejected_when_choices_are_required(svt):
+    result = run_agent(
+        "What did they take?", svt, ScriptedChat([Reply("The person took a bag.")]),
+        verify=False, answer_choices=["bag", "shoe"], max_steps=1,
+    )
+    assert result.answer is None
+    assert result.raw_answer == "The person took a bag."
+    assert result.stop_reason == "missing_submit_answer"
+
+
+def test_plain_text_answer_gets_one_structured_retry(svt):
+    result = run_agent(
+        "What did they take?", svt, ScriptedChat([
+            Reply("The person took a bag."),
+            Reply(None, [ToolCall(
+                "answer-2", "submit_answer", json.dumps({"answer": "bag"})
+            )]),
+        ]), verify=False, answer_choices=["bag", "shoe"], max_steps=2,
+    )
+    assert result.answer == "bag"
+    assert result.stop_reason == "answered"
+    assert result.steps == 2
+
+
 def test_tool_specs_are_json_serializable(svt):
     from svt_agent.llm import CostLog
     from svt_agent.tools import ToolBox

@@ -4,9 +4,12 @@ from types import SimpleNamespace
 
 from svt_agent.eval_agqa import (
     WANDB_TABLE_COLUMNS,
+    answer_choices_for_question,
     answer_scores,
+    build_answer_vocabulary,
     iter_question_records,
     log_to_wandb,
+    match_label,
     read_env_file,
     sample_questions,
     select_video_ids,
@@ -63,6 +66,29 @@ def test_relaxed_answer_matching():
     assert not answer_scores("No, they did not.", "yes")["relaxed_match"]
 
 
+def test_match_label_prefers_exact_then_relaxed():
+    assert match_label({"correct": True}) == "exact"
+    assert match_label({"correct": False, "legacy_relaxed_match": True}) == "no_match"
+    assert match_label({"correct": False}) == "no_match"
+
+
+def test_builds_grouped_answer_vocabulary_from_training_split(tmp_path):
+    path = tmp_path / "train.json"
+    path.write_text(json.dumps({
+        "q1": {"answer": "yes", "ans_type": "binary", "semantic": "object"},
+        "q2": {"answer": "no", "ans_type": "binary", "semantic": "object"},
+        "q3": {"answer": "bag", "ans_type": "open", "semantic": "object"},
+        "q4": {"answer": "shoe", "ans_type": "open", "semantic": "object"},
+        "q5": {"answer": "holding", "ans_type": "open", "semantic": "relation"},
+    }))
+    vocabulary = build_answer_vocabulary(path)
+    assert vocabulary["binary:object"] == ["no", "yes"]
+    assert vocabulary["open:object"] == ["bag", "shoe"]
+    assert answer_choices_for_question(
+        vocabulary, {"ans_type": "open", "semantic": "object"}
+    ) == ["bag", "shoe"]
+
+
 def test_reads_wandb_key_from_env_file(tmp_path):
     path = tmp_path / ".env"
     path.write_text(
@@ -80,16 +106,19 @@ def test_builds_separate_wandb_rows():
         "video_id": "v1",
         "question": "What happened?",
         "gold_answer": "bag",
-        "svt": {"answer": "bag", "total_tokens": 10},
-        "video_only": {"answer": "shoe", "total_tokens": 20},
+        "svt": {"raw_answer": "bag", "predicted_answer": "bag",
+                "correct": True, "total_tokens": 10},
+        "video_only": {"raw_answer": "shoe", "predicted_answer": "shoe",
+                       "correct": False, "total_tokens": 20},
     }]
     svt_row = dict(zip(WANDB_TABLE_COLUMNS, wandb_table_rows(records, "svt")[0]))
     video_row = dict(
         zip(WANDB_TABLE_COLUMNS, wandb_table_rows(records, "video_only")[0])
     )
-    assert svt_row["answer"] == "bag"
+    assert svt_row["predicted_answer"] == "bag"
+    assert svt_row["correct"] is True
     assert svt_row["total_tokens"] == 10
-    assert video_row["answer"] == "shoe"
+    assert video_row["predicted_answer"] == "shoe"
     assert video_row["total_tokens"] == 20
 
 

@@ -430,6 +430,15 @@ SVT, and question in the selected AGQA split. The result directory contains
 run configuration in `manifest.json`, and full traces under `traces/`. Rerunning
 the same command resumes by skipping completed questions.
 
+The paired evaluator builds `data/agqa/questions/answer_vocabulary.json` once
+from `train_balanced.txt`. For every benchmark question, both agents must finish
+by calling `submit_answer` with one canonical label from the matching AGQA
+answer-type/semantic vocabulary. `correct` and the reported `accuracy` use
+strict equality with the gold label. The older substring-based score is retained
+only as `legacy_relaxed_match` for diagnostics. Because this answer protocol is
+part of the run manifest, use a new output directory when switching an older run
+to constrained answers.
+
 To also publish separate `svt_results` and `video_only_results` tables to
 Weights & Biases, create an ignored `.env` file in the repository root:
 

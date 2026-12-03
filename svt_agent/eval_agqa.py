@@ -19,6 +19,7 @@ import json
 import os
 import random
 import re
+import secrets
 import string
 import time
 from collections import defaultdict
@@ -498,7 +499,7 @@ def log_to_wandb(
     if run_id_path.exists():
         run_id = run_id_path.read_text(encoding="utf-8").strip()
     else:
-        run_id = wandb.util.generate_id()
+        run_id = secrets.token_hex(4)
         run_id_path.write_text(run_id, encoding="utf-8")
     run = wandb.init(
         project=project,

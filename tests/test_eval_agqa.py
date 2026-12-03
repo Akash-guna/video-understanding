@@ -162,10 +162,10 @@ def test_logs_two_wandb_tables_and_reuses_run_id(tmp_path, monkeypatch):
         init=lambda **kwargs: calls["init"].append(kwargs) or FakeRun(),
         Table=lambda **kwargs: kwargs,
         Artifact=FakeArtifact,
-        util=SimpleNamespace(generate_id=lambda: "stable-id"),
     )
     monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
     monkeypatch.delenv("WANDB_API_KEY", raising=False)
+    monkeypatch.setattr("svt_agent.eval_agqa.secrets.token_hex", lambda _: "stable-id")
 
     url = log_to_wandb(
         records, summary, tmp_path, project="svt-rag", entity=None,

@@ -37,10 +37,12 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
               prompt_variant: str = "fewshot", verify: bool = True, max_steps: int = 8,
               keep_reasoning: bool = True, frames_per_clip: int = 4,
               crop_side: int = 448, system_prompt: str | None = None,
-              answer_choices: list[str] | None = None) -> AgentResult:
+              answer_choices: list[str] | None = None,
+              allow_crops: bool = True) -> AgentResult:
     cost = CostLog()
     tb = ToolBox(svt, cost, frames=frames, verifier=verifier, enable_verify=verify,
-                 frames_per_clip=frames_per_clip, crop_side=crop_side)
+                 frames_per_clip=frames_per_clip, crop_side=crop_side,
+                 enable_crops=allow_crops)
     if svt is None and not tb.enable_video:
         raise ValueError("agent needs an SVT or enabled video inspection tools")
     system = system_prompt or planner_system(
@@ -52,6 +54,11 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
             "\n\nFor the final answer, you MUST call submit_answer exactly once. "
             "Select the single canonical label that best answers the question. "
             "Do not finish with a plain-text answer."
+        )
+    if not allow_crops:
+        system += (
+            "\n\nCropping is disabled for this run. All visual tools use full frames; "
+            "never request a crop."
         )
     msgs: list[dict] = [
         {"role": "system", "content": system},

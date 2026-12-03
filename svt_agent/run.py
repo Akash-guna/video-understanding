@@ -72,6 +72,8 @@ def main(argv=None):
                     help="disable all visual tools; requires --svt")
     ap.add_argument("--frames-per-clip", type=int, default=4)
     ap.add_argument("--crop-side", type=int, default=448)
+    ap.add_argument("--no-crops", action="store_true",
+                    help="remove crop controls and send only full frames to vision")
     ap.add_argument("--max-steps", type=int, default=8)
     ap.add_argument("--trace", default=None, help="write the full trace JSON here")
     a = ap.parse_args(argv)
@@ -106,7 +108,7 @@ def main(argv=None):
     res = run_agent(a.question, svt, planner, verifier=verifier, frames=frames,
                     prompt_variant=a.prompt, verify=not a.no_verify, max_steps=a.max_steps,
                     frames_per_clip=a.frames_per_clip, crop_side=a.crop_side,
-                    system_prompt=system_prompt)
+                    system_prompt=system_prompt, allow_crops=not a.no_crops)
     print("ANSWER:", res.answer)
     print("STOP:", res.stop_reason, "| steps:", res.steps)
     for q in res.queries:

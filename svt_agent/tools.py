@@ -22,7 +22,7 @@ from .svt import SVT
 class ToolBox:
     def __init__(self, svt: SVT | None, cost: CostLog, frames: FrameSource | None = None,
                  verifier=None, frames_per_clip: int = 4, crop_side: int = 448,
-                 enable_verify: bool = True):
+                 enable_verify: bool = True, enable_crops: bool = True):
         self.svt = svt
         self.ex = Executor(svt) if svt is not None else None
         self.cost = cost
@@ -30,6 +30,7 @@ class ToolBox:
         self.verifier = verifier
         self.frames_per_clip = frames_per_clip
         self.crop_side = crop_side
+        self.enable_crops = enable_crops
         self.enable_video = enable_verify and verifier is not None and frames is not None
         self.enable_verify = self.enable_video and svt is not None
         self.results: dict[str, Result] = {}
@@ -107,6 +108,20 @@ class ToolBox:
                         "min_match": {"type": "number", "minimum": 0, "maximum": 1}},
                         "required": ["source", "target"]}}})
         if self.enable_video:
+            frame_properties = {
+                "at": {"type": "array", "items": {"type": "number"},
+                       "minItems": 1, "maxItems": 8},
+                "ask": {"type": "string"},
+            }
+            interval_properties = {
+                "range": {"type": "array", "items": {"type": "number"},
+                          "minItems": 2, "maxItems": 2},
+                "n": {"type": "integer", "minimum": 1, "maximum": 8},
+                "ask": {"type": "string"},
+            }
+            if self.enable_crops:
+                frame_properties["crop"] = crop_schema
+                interval_properties["crop"] = crop_schema
             tools += [
                 {"type": "function", "function": {
                     "name": "get_video_info",
@@ -114,31 +129,27 @@ class ToolBox:
                     "parameters": {"type": "object", "properties": {}}}},
                 {"type": "function", "function": {
                     "name": "inspect_frames",
-                    "description": "Visually inspect exact timestamps, optionally cropped by "
-                                   "SVT entities or a normalized/pixel box.",
-                    "parameters": {"type": "object", "properties": {
-                        "at": {"type": "array", "items": {"type": "number"},
-                               "minItems": 1, "maxItems": 8},
-                        "ask": {"type": "string"},
-                        "crop": crop_schema},
+                    "description": ("Visually inspect exact timestamps, optionally cropped by "
+                                    "SVT entities or a normalized/pixel box."
+                                    if self.enable_crops else
+                                    "Visually inspect full frames at exact timestamps."),
+                    "parameters": {"type": "object", "properties": frame_properties,
                         "required": ["at", "ask"]}}},
                 {"type": "function", "function": {
-                    "name": "inspect_interval", "description": "Inspect samples from a range, "
-                    "optionally cropped by SVT entities or a normalized/pixel box.",
-                    "parameters": {"type": "object", "properties": {
-                        "range": {"type": "array", "items": {"type": "number"},
-                                  "minItems": 2, "maxItems": 2},
-                        "n": {"type": "integer", "minimum": 1, "maximum": 8},
-                        "ask": {"type": "string"},
-                        "crop": crop_schema},
+                    "name": "inspect_interval", "description": (
+                        "Inspect samples from a range, optionally cropped by SVT entities or a "
+                        "normalized/pixel box." if self.enable_crops else
+                        "Inspect full-frame samples from a time range."
+                    ),
+                    "parameters": {"type": "object", "properties": interval_properties,
                         "required": ["range", "ask"]}}},
             ]
         if self.enable_verify:
             tools.append({"type": "function", "function": {
                 "name": "verify",
-                "description": "Check a query result's candidate clips visually. Crops the "
-                               "referenced entities and asks an image model a yes/no question "
-                               "per clip.",
+                "description": "Check a query result's candidate clips visually using "
+                               + ("referenced-entity crops" if self.enable_crops else "full frames")
+                               + " and ask an image model a yes/no question per clip.",
                 "parameters": {"type": "object", "properties": {
                     "result": {"type": "string"}, "ask": {"type": "string"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 8}},
@@ -239,8 +250,17 @@ class ToolBox:
             return {"more": False, "verdicts": []}
         verdicts = []
         for a, b in clips:
-            crops = crop_clip(self.svt, self.frames, (a, b), res.entities,
-                              k=self.frames_per_clip, max_side=self.crop_side)
+            if self.enable_crops:
+                crops = crop_clip(self.svt, self.frames, (a, b), res.entities,
+                                  k=self.frames_per_clip, max_side=self.crop_side)
+            else:
+                picks = np.unique(np.linspace(
+                    a, b, num=min(self.frames_per_clip, b - a + 1)
+                ).round().astype(int))
+                crops = frames_at_times(
+                    self.frames, [float(frame) / self.svt.fps for frame in picks]
+                )
+                crops = self._resize_samples(crops)
             content = [{"type": "text",
                         "text": f"Frames at t = {', '.join(str(c.time_s) for c in crops)} s."}]
             content += [{"type": "image_url", "image_url": {"url": c.data_uri()}} for c in crops]
@@ -306,6 +326,8 @@ class ToolBox:
     def _apply_crop(self, samples: list[Crop], spec: dict | None) -> list[Crop]:
         if spec is None:
             return samples
+        if not self.enable_crops:
+            raise ValueError("cropping is disabled for this run")
         if not isinstance(spec, dict):
             raise ValueError("crop must be an object")
         has_entities, has_box = "entities" in spec, "box" in spec
@@ -404,15 +426,7 @@ class ToolBox:
                  interval_s: list[float] | None = None,
                  crop_requested: bool = False) -> dict:
         assert self.verifier is not None
-        prepared = []
-        for crop in crops:
-            img = crop.image
-            scale = self.crop_side / max(img.size)
-            if scale < 1:
-                img = img.resize((max(1, int(img.width * scale)),
-                                  max(1, int(img.height * scale))))
-            prepared.append(Crop(crop.frame, crop.time_s, img,
-                                 source_box=crop.source_box, cropped=crop.cropped))
+        prepared = self._resize_samples(crops)
         times = [c.time_s for c in prepared]
         content = [{"type": "text", "text": f"Frames at t = {', '.join(map(str, times))} s."}]
         content += [{"type": "image_url", "image_url": {"url": c.data_uri()}}
@@ -439,6 +453,18 @@ class ToolBox:
         self.video_inspections.append({"tool": tool, "ask": instruction,
                                        "sampled_at": times, "range": interval_s, **out})
         return out
+
+    def _resize_samples(self, crops: list[Crop]) -> list[Crop]:
+        prepared = []
+        for crop in crops:
+            img = crop.image
+            scale = self.crop_side / max(img.size)
+            if scale < 1:
+                img = img.resize((max(1, int(img.width * scale)),
+                                  max(1, int(img.height * scale))))
+            prepared.append(Crop(crop.frame, crop.time_s, img,
+                                 source_box=crop.source_box, cropped=crop.cropped))
+        return prepared
 
 
 def _parse_verdict(text: str) -> dict:

@@ -343,6 +343,7 @@ def run_mode(
     frames_per_clip: int,
     crop_side: int,
     answer_choices: list[str],
+    allow_crops: bool,
 ) -> tuple[dict[str, Any], AgentResult | None]:
     started = time.monotonic()
     try:
@@ -360,6 +361,7 @@ def run_mode(
             crop_side=crop_side,
             system_prompt=system_prompt,
             answer_choices=answer_choices,
+            allow_crops=allow_crops,
         )
         return compact_metrics(result, gold, time.monotonic() - started), result
     except Exception as error:  # one failed sample must not stop a long benchmark
@@ -609,6 +611,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-steps", type=int, default=10)
     parser.add_argument("--frames-per-clip", type=int, default=4)
     parser.add_argument("--crop-side", type=int, default=448)
+    parser.add_argument("--no-crops", action="store_true",
+                        help="remove crop controls and send only full frames to vision")
     parser.add_argument("--out-dir", type=Path, default=Path("results/agqa_paired"))
     parser.add_argument("--wandb-project",
                         help="upload two result tables and outputs to this W&B project")
@@ -651,6 +655,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         "max_steps": args.max_steps,
         "frames_per_clip": args.frames_per_clip,
         "crop_side": args.crop_side,
+        "allow_crops": not args.no_crops,
     }
     manifest_path = args.out_dir / "manifest.json"
     if manifest_path.exists() and json.loads(manifest_path.read_text()) != config:
@@ -727,6 +732,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                 frames_per_clip=args.frames_per_clip,
                 crop_side=args.crop_side,
                 answer_choices=answer_choices,
+                allow_crops=not args.no_crops,
             )
             svt_metrics, svt_result = run_mode(
                 "svt", system_prompt=svt_prompt, **common
@@ -755,6 +761,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                     f"tokens={svt_metrics['total_tokens']} "
                     f"match={match_label(svt_metrics)} "
                     f"images={svt_metrics['images_sent']} "
+                    f"image_full={svt_metrics['full_frame_images']} "
+                    f"image_cropped={svt_metrics['cropped_images']} "
                     f"pixels={svt_metrics['image_pixels_sent']} wall={svt_metrics['wall_s']}s"
                 )
                 print(
@@ -762,6 +770,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                     f"tokens={video_metrics['total_tokens']} "
                     f"match={match_label(video_metrics)} "
                     f"images={video_metrics['images_sent']} "
+                    f"image_full={video_metrics['full_frame_images']} "
+                    f"image_cropped={video_metrics['cropped_images']} "
                     f"pixels={video_metrics['image_pixels_sent']} "
                     f"wall={video_metrics['wall_s']}s"
                 )

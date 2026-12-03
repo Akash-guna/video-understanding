@@ -161,6 +161,18 @@ def test_end_to_end_with_fake_models(svt):
     assert s["verifier"]["image_pixels_sent"] > 0
 
 
+def test_verify_uses_full_frames_when_crops_are_disabled(svt):
+    planner, verifier = fake_models()
+    result = run_agent(
+        "How many times does the person touch the door?", svt, planner,
+        verifier=verifier, frames=SyntheticFrames(svt), allow_crops=False,
+    )
+    summary = result.cost["summary"]["verifier"]
+    assert summary["images"] == 12
+    assert summary["full_frame_images"] == 12
+    assert summary["cropped_images"] == 0
+
+
 def test_inspect_frames_can_crop_to_svt_entities(svt):
     from svt_agent.llm import CostLog
     from svt_agent.tools import ToolBox

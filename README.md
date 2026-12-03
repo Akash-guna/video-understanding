@@ -439,6 +439,10 @@ only as `legacy_relaxed_match` for diagnostics. Because this answer protocol is
 part of the run manifest, use a new output directory when switching an older run
 to constrained answers.
 
+Add `--no-crops` to run a full-frame ablation. This removes crop controls from
+the visual tool schemas and also makes SVT verification send full frames. Use a
+separate output directory because crop policy is part of the run manifest.
+
 To also publish separate `svt_results` and `video_only_results` tables to
 Weights & Biases, create an ignored `.env` file in the repository root:
 

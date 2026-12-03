@@ -82,6 +82,40 @@ def test_video_only_tools_do_not_expose_svt_operations():
     ]
 
 
+def test_no_crops_removes_schema_and_rejects_crop_arguments():
+    vision = ScriptedChat([Reply(json.dumps({
+        "observation": "A full frame.", "relevant_times_s": [1.0], "confidence": 1.0,
+    }))])
+    box = ToolBox(
+        None, CostLog(), frames=FakeVideo(), verifier=vision, enable_crops=False
+    )
+    specs = {tool["function"]["name"]: tool for tool in box.specs()}
+    properties = specs["inspect_frames"]["function"]["parameters"]["properties"]
+    assert "crop" not in properties
+
+    rejected = box.call("inspect_frames", json.dumps({
+        "at": [1.0], "ask": "What is visible?",
+        "crop": {"box": [0, 0, 1, 1], "normalized": True},
+    }))
+    assert rejected["error"] == "cropping is disabled for this run"
+
+
+def test_no_crops_sends_full_frames_only():
+    cost = CostLog()
+    vision = ScriptedChat([Reply(json.dumps({
+        "observation": "A full frame.", "relevant_times_s": [1.0], "confidence": 1.0,
+    }))])
+    box = ToolBox(
+        None, cost, frames=FakeVideo(), verifier=vision, enable_crops=False
+    )
+    box.call("inspect_frames", json.dumps({
+        "at": [1.0], "ask": "What is visible?",
+    }))
+    summary = cost.summary()["inspector"]
+    assert summary["full_frame_images"] == 1
+    assert summary["cropped_images"] == 0
+
+
 def test_video_timestamp_errors_are_returned_to_model():
     box = ToolBox(None, CostLog(), frames=FakeVideo(),
                   verifier=ScriptedChat([]), enable_verify=True)

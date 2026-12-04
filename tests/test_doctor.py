@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -110,13 +111,9 @@ def test_cache_variable_from_another_project_warns(doctor, monkeypatch, tmp_path
 
 def test_gpu_flag_without_a_gpu_fails_clearly(doctor, monkeypatch):
     monkeypatch.setattr(doctor, "visible_gpus", lambda: [])
-    monkeypatch.setattr(doctor, "SVT_PYTHON", Path(sys.executable))
-    monkeypatch.setattr(doctor, "run", lambda cmd, timeout=600, env=None: (0, json.dumps({}), ""))
     out = []
-    doctor.check_svt_env(out, quick=False, gpu=True)
-    cuda = next(check for check in out if check.name == "CUDA for detectors")
-    assert cuda.status == "FAIL" and "no GPU" in cuda.detail
-
+    doctor.check_gpu_execution(out, gpu=True)
+    assert out[0].status == "FAIL" and "no GPU" in out[0].detail and "sbatch" in out[0].fix
 
 def test_user_site_packages_are_reported(doctor, monkeypatch, tmp_path):
     monkeypatch.setattr(doctor.Path, "home", lambda: tmp_path)
@@ -150,26 +147,58 @@ def test_clip_is_found_through_project_ultralytics_settings(doctor, monkeypatch,
     assert statuses["CLIP text encoder (YOLO-World)"] == "OK"
 
 
-@pytest.mark.parametrize("providers, status", [
-    (["CUDAExecutionProvider", "CPUExecutionProvider"], "OK"),
-    (["CPUExecutionProvider"], "FAIL"),
+@pytest.mark.parametrize("probe, expected", [
+    ({"torch": "ok on A100", "yolo": "cuda", "onnx:det.onnx": "CUDAExecutionProvider",
+      "onnx:pose.onnx": "CUDAExecutionProvider"},
+     {"SVT env PyTorch on GPU": "OK", "YOLO-World on GPU": "OK",
+      "pose model det.onnx on GPU": "OK", "pose model pose.onnx on GPU": "OK"}),
+    ({"torch": "ok on A100", "yolo": "cpu", "onnx:det.onnx": "CPUExecutionProvider",
+      "onnx:pose.onnx": "CUDAExecutionProvider"},
+     {"YOLO-World on GPU": "FAIL", "pose model det.onnx on GPU": "FAIL",
+      "pose model pose.onnx on GPU": "OK"}),
+    ({"torch": "ERROR RuntimeError('no kernel image')"},
+     {"SVT env PyTorch on GPU": "FAIL", "YOLO-World on GPU": "FAIL"}),
 ])
-def test_gpu_check_opens_a_pose_model(doctor, monkeypatch, tmp_path, providers, status):
-    _sized(tmp_path / "hub" / "checkpoints" / "pose.onnx", 10)
+def test_gpu_workloads_are_checked_individually(doctor, monkeypatch, tmp_path, probe, expected):
+    for name in ("det.onnx", "pose.onnx"):
+        _sized(tmp_path / "hub" / "checkpoints" / name, 10)
     monkeypatch.setenv("TORCH_HOME", str(tmp_path))
     monkeypatch.setattr(doctor, "visible_gpus", lambda: ["GPU 0: A100"])
     monkeypatch.setattr(doctor, "SVT_PYTHON", Path(sys.executable))
+    monkeypatch.setattr(doctor, "container_tool", lambda: None)
     seen = {}
 
     def fake_run(cmd, timeout=600, env=None):
-        if env and "DOCTOR_ONNX_MODEL" in env:
+        if env and "DOCTOR_ONNX_MODELS" in env:
             seen.update(env)
-            return 0, json.dumps({"cuda": "A100", "ort_session": providers}), ""
+            return 0, json.dumps(probe), ""
         return 0, "", ""
 
     monkeypatch.setattr(doctor, "run", fake_run)
     out = []
-    doctor.check_svt_env(out, quick=False, gpu=True)
-    check = next(c for c in out if c.name == "ONNX Runtime CUDA (pose)")
-    assert check.status == status
-    assert seen["DOCTOR_ONNX_MODEL"].endswith("pose.onnx") and "LD_LIBRARY_PATH" in seen
+    doctor.check_gpu_execution(out, gpu=True)
+    statuses = {c.name: c.status for c in out}
+    for name, status in expected.items():
+        assert statuses[name] == status, (name, out)
+    assert len(seen["DOCTOR_ONNX_MODELS"].split(os.pathsep)) == 2
+    assert "LD_LIBRARY_PATH" in seen and "YOLO_CONFIG_DIR" in seen
+
+
+def test_container_gpu_probe_uses_nv(doctor, monkeypatch, tmp_path):
+    sif = tmp_path / "vllm.sif"
+    sif.write_bytes(b"")
+    monkeypatch.setattr(doctor, "SIF", sif)
+    monkeypatch.setattr(doctor, "SVT_PYTHON", tmp_path / "missing-python")
+    monkeypatch.setattr(doctor, "visible_gpus", lambda: ["GPU 0: A100"])
+    monkeypatch.setattr(doctor, "container_tool", lambda: "/usr/bin/singularity")
+    calls = []
+
+    def fake_run(cmd, timeout=600, env=None):
+        calls.append(cmd)
+        return 0, json.dumps({"torch": "ok on A100"}), ""
+
+    monkeypatch.setattr(doctor, "run", fake_run)
+    out = []
+    doctor.check_gpu_execution(out, gpu=True)
+    assert "--nv" in calls[-1]
+    assert {c.name: c.status for c in out}["vLLM container PyTorch on GPU"] == "OK"

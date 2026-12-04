@@ -324,15 +324,6 @@ try:
     out["onnx_providers"] = onnxruntime.get_available_providers()
 except Exception:
     out["onnx_providers"] = []
-model = __import__("os").environ.get("DOCTOR_ONNX_MODEL")
-if model:  # what pose estimation does: open a model on CUDA and see where it ends up
-    try:
-        import onnxruntime
-        session = onnxruntime.InferenceSession(
-            model, providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
-        out["ort_session"] = session.get_providers()
-    except Exception as error:
-        out["ort_session"] = ["ERROR " + repr(error)[:200]]
 try:
     from importlib import metadata
     names = {(d.metadata["Name"] or "").lower() for d in metadata.distributions()}
@@ -359,7 +350,7 @@ def pose_weights_dir() -> Path:
     return base / "hub" / "checkpoints"
 
 
-def check_svt_env(out: list, quick: bool, gpu: bool) -> None:
+def check_svt_env(out: list, quick: bool) -> None:
     if not SVT_PYTHON.exists():
         out.append(Check(FAIL, "SVT environment", f"{SVT_PYTHON} missing",
                          "bash hpc/setup_svt_env.sh (on a login node)"))
@@ -368,11 +359,7 @@ def check_svt_env(out: list, quick: bool, gpu: bool) -> None:
     if quick:
         out.append(Check(SKIP, "SVT packages", "--quick"))
         return
-    env = {"LD_LIBRARY_PATH": pip_cuda_lib_path()}  # as hpc/common.sh use_pip_cuda_libs
-    pose_models = sorted(pose_weights_dir().glob("*.onnx"))
-    if gpu and pose_models:
-        env["DOCTOR_ONNX_MODEL"] = str(pose_models[0])
-    code, stdout, stderr = run([str(SVT_PYTHON), "-c", SVT_PROBE], timeout=300, env=env)
+    code, stdout, stderr = run([str(SVT_PYTHON), "-c", SVT_PROBE], timeout=300)
     try:
         found = json.loads(stdout.strip().splitlines()[-1])
     except (IndexError, json.JSONDecodeError):
@@ -400,33 +387,9 @@ def check_svt_env(out: list, quick: bool, gpu: bool) -> None:
     else:
         out.append(Check(OK, "ONNX Runtime install", "onnxruntime-gpu only"))
 
-    cuda = found.get("cuda", "")
-    if gpu and not visible_gpus():
-        out.append(Check(FAIL, "CUDA for detectors", "--gpu given, but this node has no GPU",
-                         "run on a GPU node: srun --account=csci_ga_2271-2026fa "
-                         "--partition=c12m85-a100-1 --gres=gpu:a100:1 --time=00:15:00 "
-                         "--pty python3 hpc/doctor.py --gpu"))
-        return
-    if not gpu:
-        out.append(Check(SKIP, "CUDA for detectors",
-                         "rerun with --gpu on a GPU node to test (torch CUDA build "
-                         f"{found.get('torch_cuda_build') or 'none'})"))
-        return
-    out.append(Check(OK if cuda else FAIL, "torch CUDA", cuda or "torch.cuda.is_available() "
-                     "is False", "" if cuda else "reinstall torch with CUDA in the SVT env"))
-    session = found.get("ort_session")
-    if session is None:
-        out.append(Check(WARN, "ONNX Runtime CUDA (pose)", "not tested: no cached pose model",
-                         "cache the detector weights first, then rerun with --gpu"))
-    elif "CUDAExecutionProvider" in session:
-        out.append(Check(OK, "ONNX Runtime CUDA (pose)", "a pose model opened on the GPU"))
-    else:
-        out.append(Check(FAIL, "ONNX Runtime CUDA (pose)",
-                         f"a pose model fell back to {', '.join(session)}; pose estimation "
-                         "would run on the CPU (~4 frames/s)",
-                         "CUDA/cuDNN libraries not found: check that hpc/common.sh "
-                         "use_pip_cuda_libs finds site-packages/nvidia/*/lib, and that "
-                         "onnxruntime-gpu targets the same CUDA major version as torch"))
+    out.append(Check(OK if found.get("torch_cuda_build") else FAIL, "torch CUDA build",
+                     found.get("torch_cuda_build") or "CPU-only torch",
+                     "bash hpc/setup_svt_env.sh (installs the CUDA build of torch)"))
 
 
 def check_detector_weights(out: list) -> None:
@@ -457,6 +420,124 @@ def check_detector_weights(out: list) -> None:
     clip = sorted(p.name for p in (weights_dir / "clip").glob("*.pt"))
     out.append(Check(OK if clip else FAIL, "CLIP text encoder (YOLO-World)",
                      ", ".join(clip) if clip else f"nothing in {weights_dir / 'clip'}", fix))
+
+
+# ----------------------------------------------------------------- work that needs the GPU
+SVT_GPU_PROBE = r"""
+import json, os
+out = {}
+try:  # PyTorch: YOLO-World and its CLIP text encoder
+    import torch
+    x = torch.randn(512, 512, device="cuda")
+    float((x @ x).sum())  # a real kernel: catches driver/CUDA and GPU-architecture mismatches
+    out["torch"] = "ok on " + torch.cuda.get_device_name(0)
+except Exception as error:
+    out["torch"] = "ERROR " + repr(error)[:300]
+weights = os.environ.get("DOCTOR_YOLO")
+if weights:  # object detection, the way the generator runs it (device 0)
+    try:
+        import numpy as np
+        from ultralytics import YOLOWorld
+        model = YOLOWorld(weights)
+        model.predict(np.zeros((640, 640, 3), dtype=np.uint8), device=0, verbose=False)
+        out["yolo"] = next(model.model.parameters()).device.type
+    except Exception as error:
+        out["yolo"] = "ERROR " + repr(error)[:300]
+for path in filter(None, os.environ.get("DOCTOR_ONNX_MODELS", "").split(os.pathsep)):
+    try:  # pose: person detector + RTMPose, opened as rtmlib opens them
+        import onnxruntime
+        session = onnxruntime.InferenceSession(
+            path, providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
+        out["onnx:" + os.path.basename(path)] = session.get_providers()[0]
+    except Exception as error:
+        out["onnx:" + os.path.basename(path)] = "ERROR " + repr(error)[:300]
+print(json.dumps(out))
+"""
+
+CONTAINER_GPU_PROBE = r"""
+import json
+try:  # vLLM serves the planner and verifier through PyTorch on the GPU
+    import torch
+    x = torch.randn(512, 512, device="cuda")
+    float((x @ x).sum())
+    print(json.dumps({"torch": "ok on " + torch.cuda.get_device_name(0)}))
+except Exception as error:
+    print(json.dumps({"torch": "ERROR " + repr(error)[:300]}))
+"""
+
+GPU_JOB_HINT = ("submit from the repo on scratch: sbatch --account=csci_ga_2271-2026fa "
+                "--partition=c12m85-a100-1 --gres=gpu:a100:1 --time=00:15:00 "
+                "--output=logs/doctor_gpu_%j.out --wrap 'python3 hpc/doctor.py --gpu'")
+
+
+def last_json(stdout: str) -> dict | None:
+    try:
+        return json.loads(stdout.strip().splitlines()[-1])
+    except (IndexError, json.JSONDecodeError):
+        return None
+
+
+def check_gpu_execution(out: list, gpu: bool) -> None:
+    """Run a little of every GPU workload and check it really stays on the GPU."""
+    if not gpu:
+        out.append(Check(SKIP, "GPU workloads", "only tested with --gpu, on a GPU node"))
+        return
+    gpus = visible_gpus()
+    if not gpus:
+        out.append(Check(FAIL, "GPU workloads", "--gpu given, but this node has no GPU",
+                         GPU_JOB_HINT))
+        return
+    out.append(Check(OK, "GPU", "; ".join(gpus)))
+
+    # SVT generation: same library path and Ultralytics settings as hpc/agqa_svt.sbatch
+    if SVT_PYTHON.exists():
+        yolo = ROOT / "data" / "model_cache" / "ultralytics" / "yolov8s-worldv2.pt"
+        onnx = sorted(pose_weights_dir().glob("*.onnx"))
+        env = {"LD_LIBRARY_PATH": pip_cuda_lib_path(),
+               "YOLO_CONFIG_DIR": os.environ.get(
+                   "YOLO_CONFIG_DIR", str(ROOT / "data" / "model_cache" / "ultralytics_config")),
+               "DOCTOR_YOLO": str(yolo) if yolo.exists() else "",
+               "DOCTOR_ONNX_MODELS": os.pathsep.join(map(str, onnx))}
+        code, stdout, stderr = run([str(SVT_PYTHON), "-c", SVT_GPU_PROBE], timeout=600, env=env)
+        found = last_json(stdout)
+        if found is None:
+            out.append(Check(FAIL, "SVT GPU probe", (stderr or stdout).strip()[-300:]))
+        else:
+            torch_ok = not found["torch"].startswith("ERROR")
+            out.append(Check(OK if torch_ok else FAIL, "SVT env PyTorch on GPU", found["torch"],
+                             "reinstall torch for this cluster's driver in the SVT env"))
+            if "yolo" not in found:
+                out.append(Check(FAIL, "YOLO-World on GPU", "not tested: weights not cached",
+                                 "python hpc/cache_detector_weights.py (see the weights section)"))
+            else:
+                on_gpu = found["yolo"] == "cuda"
+                out.append(Check(OK if on_gpu else FAIL, "YOLO-World on GPU",
+                                 "ran one frame on cuda" if on_gpu else found["yolo"],
+                                 "see the PyTorch line above"))
+            onnx_results = {k[5:]: v for k, v in found.items() if k.startswith("onnx:")}
+            if not onnx_results:
+                out.append(Check(FAIL, "pose models on GPU", "not tested: no cached ONNX models",
+                                 "python hpc/cache_detector_weights.py"))
+            for name, provider in onnx_results.items():
+                on_gpu = provider == "CUDAExecutionProvider"
+                out.append(Check(OK if on_gpu else FAIL, f"pose model {name} on GPU",
+                                 provider if on_gpu else f"fell back to {provider}",
+                                 "ONNX Runtime cannot load CUDA/cuDNN: hpc/common.sh "
+                                 "use_pip_cuda_libs must find site-packages/nvidia/*/lib, and "
+                                 "onnxruntime-gpu must target torch's CUDA major version"))
+
+    # vLLM container: started with --nv, as start_vllm does
+    ct = container_tool()
+    if SIF.exists() and ct:
+        bind = ["-B", str(SCRATCH_DIR)] if SCRATCH_DIR.exists() else []
+        code, stdout, stderr = run([ct, "exec", "--nv", *bind, str(SIF), "python3", "-c",
+                                    CONTAINER_GPU_PROBE], timeout=300)
+        found = last_json(stdout)
+        result = found["torch"] if found else (stderr or stdout).strip()[-300:]
+        ok = bool(found) and not result.startswith("ERROR")
+        out.append(Check(OK if ok else FAIL, "vLLM container PyTorch on GPU", result,
+                         "the container cannot use the GPU: check --nv and that the node's "
+                         "driver supports the container's CUDA version"))
 
 
 # ------------------------------------------------------------------------- AGQA data
@@ -590,8 +671,9 @@ def main(argv: list | None = None) -> int:
     check_user_site(report.section("Shared Python packages"))
     check_container(report.section("vLLM container (planner / verifier)"), args.quick)
     check_llm_weights(report.section(f"LLM weights in {HF_HOME}"))
-    check_svt_env(report.section("SVT generation environment"), args.quick, args.gpu)
+    check_svt_env(report.section("SVT generation environment"), args.quick)
     check_detector_weights(report.section("Detector weights (needed offline on GPU nodes)"))
+    check_gpu_execution(report.section("Work that must run on the GPU (--gpu)"), args.gpu)
     check_downloads(report.section(f"AGQA downloads in {AGQA}"))
     check_svts(report.section("SVTs"))
     check_jobs(report.section("Slurm"))

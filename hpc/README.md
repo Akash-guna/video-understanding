@@ -239,8 +239,18 @@ SKIP_DOWNLOAD=1 bash hpc/prepare_agqa.sh
 **Checking the setup.** `python3 hpc/doctor.py` checks everything above: the repository
 and `data/` location, cluster tools, the vLLM container and its packages, LLM weights, the
 SVT environment, cached detector weights, every download (exact file sizes), SVT progress
-and queued jobs. It prints a fix for each problem. Add `--gpu` on a GPU node to also test
-CUDA for the detectors, or `--quick` to skip the slower package imports.
+and queued jobs. It prints a fix for each problem; `--quick` skips the slower package imports.
+
+`--gpu` also runs a little of every workload that must use the GPU and checks that it stays
+there: PyTorch in the SVT environment, YOLO-World on one frame, both ONNX pose models
+(person detector and RTMPose), and PyTorch inside the vLLM container started with `--nv`.
+Each can silently fall back to the CPU, so run it on a GPU node after any environment
+change:
+
+```bash
+sbatch --account=csci_ga_2271-2026fa --partition=c12m85-a100-1 --gres=gpu:a100:1 \
+       --time=00:15:00 --output=logs/doctor_gpu_%j.out --wrap "python3 hpc/doctor.py --gpu"
+```
 
 **Resuming.** Every step can be rerun: each download connection resumes its own byte
 range, the reassembled zip is CRC-checked before unpacking, and finished inputs and SVTs

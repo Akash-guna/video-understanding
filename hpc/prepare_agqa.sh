@@ -19,7 +19,7 @@
 #   PARTS=8               parallel connections for the video download
 #   SCOPE=test|all        test-split videos only (default), or every downloaded video
 #   MAX_VIDEOS, SEED      optional seeded sample; matches eval_agqa --max-videos/--seed
-#   CPU_PARTITION         partition for the CPU jobs (default: the cluster's default)
+#   CPU_PARTITION         override the CPU partition set in the scripts (n2c48m24)
 #   SKIP_DOWNLOAD=1       skip the download jobs
 #   SKIP_ACTION_GENOME=1  skip the Action Genome annotations (not needed for SVTs)
 #   ARCHIVE_DIR           backup location (default /archive/$USER/video-understanding)

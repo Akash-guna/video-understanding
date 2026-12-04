@@ -8,6 +8,7 @@
 #
 #SBATCH --job-name=agqa-select
 #SBATCH --account=csci_ga_2271-2026fa
+#SBATCH --partition=n2c48m24          # CPU; this cluster requires a partition
 #SBATCH --cpus-per-task=2
 #SBATCH --mem=16G
 #SBATCH --time=02:00:00

@@ -201,7 +201,7 @@ bash hpc/prepare_agqa.sh                              # every test-split video, 
 | `PARTS` | 8 | parallel connections for the video download |
 | `SCOPE` | `test` | `test`: videos with test-split questions; `all`: all 9,848 videos |
 | `MAX_VIDEOS`, `SEED` | all, 42 | seeded sample; the same values in `eval_agqa` select the same videos |
-| `CPU_PARTITION` | cluster default | partition for the CPU jobs (`sinfo` lists them) |
+| `CPU_PARTITION` | `n2c48m24` | partition for the CPU jobs; the cluster requires one (`sinfo -s` lists them) |
 | `SKIP_DOWNLOAD=1` | off | skip the download jobs |
 | `SKIP_ACTION_GENOME=1` | off | skip the Action Genome annotations |
 | `ARCHIVE_DIR` | `/archive/$USER/video-understanding` | where SVT backups go |

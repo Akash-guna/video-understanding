@@ -1,0 +1,44 @@
+#!/bin/bash
+# One-time: create the Python environment for SVT generation (YOLO-World + RTMPose) on
+# scratch and download its model weights. Run on a node WITH internet (login node).
+#
+#   bash hpc/setup_svt_env.sh
+#   SVT_ENV_DIR=/scratch/$USER/envs/svt bash hpc/setup_svt_env.sh   # other location
+#
+# hpc/agqa_svt.sbatch uses $SCRATCH_DIR/conda-envs/svt-generation/bin/python unless
+# SVT_PYTHON is set.
+set -euo pipefail
+source "$(dirname "$0")/common.sh"
+cd "$PROJ_DIR"
+
+ENV_DIR="${SVT_ENV_DIR:-$SCRATCH_DIR/conda-envs/svt-generation}"
+if [ ! -x "$ENV_DIR/bin/python" ]; then
+  if command -v conda >/dev/null 2>&1; then
+    conda create -y -p "$ENV_DIR" python=3.11
+  elif command -v python3.11 >/dev/null 2>&1; then
+    python3.11 -m venv "$ENV_DIR"
+  else
+    echo "need conda or python3.11 on PATH; try 'module avail anaconda' then 'module load ...'" >&2
+    exit 1
+  fi
+fi
+PY="$ENV_DIR/bin/python"
+"$PY" -m pip install --upgrade pip
+# PyPI's Linux PyTorch wheels include CUDA, which YOLO-World needs on the GPU.
+"$PY" -m pip install torch torchvision
+"$PY" -m pip install -r experiments/svt_generation/requirements.txt
+# Swap the CPU ONNX Runtime for the CUDA build so pose estimation also uses the GPU.
+"$PY" -m pip uninstall -y onnxruntime
+"$PY" -m pip install "onnxruntime-gpu>=1.17,<2"
+
+# Fetch the weights now, since GPU nodes may have no internet. They are cached under
+# data/model_cache/ in this repository (CLIP text weights go to ~/.cache).
+"$PY" - <<'PY'
+from experiments.object_detection.detector import load_object_detector
+from experiments.skeleton_detector.detector import load_pose_engine
+
+load_object_detector()
+load_pose_engine(runtime="rtmlib", device="cpu")
+print("detector and pose weights cached")
+PY
+echo "SVT environment ready: $PY"

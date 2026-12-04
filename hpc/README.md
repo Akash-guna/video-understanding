@@ -167,6 +167,53 @@ $CT exec --nv -B "$SCRATCH_DIR" "$SIF" python3 -m svt_agent.run \
   --trace results/video_only_trace.json
 ```
 
+## 9. Prepare AGQA data (videos, questions, SVTs)
+
+One command submits the whole pipeline as dependent jobs. CPU jobs download in
+parallel; then GPU array tasks generate SVTs in parallel; then a CPU job checks them.
+
+```text
+download videos (CPU, 16.3 GB) ──┐
+                                 ├─> select videos + answer vocabulary (CPU)
+download questions (CPU, 142 MB)─┘        └─> SVT generation, NUM_SHARDS GPU tasks
+                                                   └─> completeness check (CPU)
+```
+
+Once, on a login node (needs internet), after `hpc/setup.sh`:
+
+```bash
+bash hpc/setup_svt_env.sh     # YOLO-World + RTMPose environment on scratch, weights cached
+```
+
+Then:
+
+```bash
+MAX_VIDEOS=50 NUM_SHARDS=2 bash hpc/prepare_agqa.sh   # small first run; check timings
+bash hpc/prepare_agqa.sh                              # every test-split video, 8 GPU shards
+```
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `NUM_SHARDS` | 8 | GPU array tasks; each loads the models once and takes every Nth video |
+| `MAX_PARALLEL` | 4 | GPU tasks allowed to run at the same time |
+| `SCOPE` | `test` | `test`: videos with test-split questions; `all`: all 9,848 videos |
+| `MAX_VIDEOS`, `SEED` | all, 42 | seeded sample; the same values in `eval_agqa` select the same videos |
+| `CPU_PARTITION` | cluster default | partition for the CPU jobs (`sinfo` lists them) |
+| `SKIP_DOWNLOAD=1` | off | skip the download jobs |
+
+If compute nodes have no internet, download on a login node first and skip that step:
+
+```bash
+bash hpc/agqa_download.sbatch questions && bash hpc/agqa_download.sbatch videos
+SKIP_DOWNLOAD=1 bash hpc/prepare_agqa.sh
+```
+
+Everything resumes: downloads continue where they stopped, finished inputs and SVTs are
+skipped, so rerunning the script after a failure or timeout only does the remaining work.
+`data/agqa/svt_missing.txt` lists videos still without an SVT after the check;
+`data/agqa/svt/failures.jsonl` records per-video errors. Output layout matches the
+`eval_agqa` defaults: `data/agqa/{videos,questions,svt}`.
+
 ## Troubleshooting
 
 | Symptom | Cause | Fix |

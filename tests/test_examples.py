@@ -1,0 +1,150 @@
+import json
+
+import pytest
+from PIL import Image
+
+from svt_agent.agent import run_agent
+from svt_agent.examples import DEFAULT_EXAMPLES, load_examples, usable
+from svt_agent.frames import VideoInfo
+from svt_agent.llm import CostLog, Reply, ScriptedChat
+from svt_agent.svt import SVT
+from svt_agent.tools import ToolBox
+
+CLASSES = ["cup/glass/bottle", "book", "table", "towel", "sofa/couch", "refrigerator", "laptop"]
+
+
+class FakeVideo:
+    def info(self):
+        return VideoInfo(fps=1, width=200, height=100, n_frames=32)
+
+    def get(self, frame):
+        return Image.new("RGB", (200, 100), (frame * 7 % 255, 20, 30))
+
+
+@pytest.fixture
+def class_svt(tmp_path):
+    """A trackerless SVT containing every class the bundled examples refer to."""
+    rows = [{"_meta": {"fps": 1, "width": 200, "height": 100, "n_frames": 32,
+                       "tracked": False, "video": None}}]
+    for frame in range(32):
+        rows.append({"frame": frame, "detection_id": 0, "cls": "person",
+                     "box": [10, 10, 60, 90],
+                     "kp": {"right_wrist": [55, 50, 0.9], "left_wrist": [15, 50, 0.9]}})
+        for index, cls in enumerate(CLASSES, 1):
+            x = 40 + 18 * index
+            rows.append({"frame": frame, "detection_id": index, "cls": cls,
+                         "box": [x, 40, x + 15, 60]})
+    path = tmp_path / "scene.svt.jsonl"
+    path.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
+    return SVT.load(path)
+
+
+def _vision():
+    return ScriptedChat(lambda m, t: Reply(json.dumps(
+        {"observation": "ok", "relevant_times_s": [1.0], "confidence": 0.9})), model="v")
+
+
+def _answer_immediately(seen):
+    def planner(messages, tools):
+        seen.append(list(messages))
+        return Reply("done")
+    return ScriptedChat(planner)
+
+
+def test_bundled_examples_load_and_cover_both_modes():
+    examples = load_examples()
+    assert len(examples) >= 5
+    video_only = {"get_video_info", "inspect_frames", "inspect_interval"}
+    assert usable(examples, video_only), "video-only runs need at least one example"
+    assert any("relate" in example.tools for example in examples)
+
+
+def test_bundled_example_svt_calls_execute(class_svt):
+    """Every query_svt and relate call in the examples runs against a real class SVT."""
+    box = ToolBox(class_svt, CostLog(), enable_verify=False)
+    for example in load_examples():
+        for step in example.steps:
+            if step.tool in {"query_svt", "relate", "list_entities"}:
+                out = box.call(step.tool, json.dumps(step.args))
+                assert "error" not in out, (example.question, step.tool, out)
+
+
+def test_invalid_example_is_rejected_with_its_position(tmp_path):
+    path = tmp_path / "bad.json"
+    path.write_text(json.dumps([{"question": "q", "answer": "a", "steps": [
+        {"tool": "query_svt", "args": {"query": "when", "condition": {"op": "nearby"}},
+         "result": {}}]}]))
+    with pytest.raises(ValueError, match="example 1: step 1"):
+        load_examples(path)
+
+
+def test_unknown_tool_is_rejected(tmp_path):
+    path = tmp_path / "bad.json"
+    path.write_text(json.dumps([{"question": "q", "answer": "a", "steps": [
+        {"tool": "teleport", "args": {}, "result": {}}]}]))
+    with pytest.raises(ValueError, match="unknown tool"):
+        load_examples(path)
+
+
+def test_no_examples_leaves_conversation_unchanged(class_svt):
+    seen = []
+    result = run_agent("q", class_svt, _answer_immediately(seen), verify=False)
+    assert len(seen[0]) == 2 and result.examples_used == 0
+    assert "Worked examples" not in seen[0][0]["content"]
+
+
+def test_system_format_appends_transcripts(class_svt):
+    seen = []
+    result = run_agent("Which object?", class_svt, _answer_immediately(seen),
+                       verifier=_vision(), frames=FakeVideo(),
+                       examples=load_examples(), examples_format="system")
+    system = seen[0][0]["content"]
+    assert "Worked examples" in system and "relate: {" in system
+    assert [m["role"] for m in seen[0]] == ["system", "user"]
+    assert seen[0][1]["content"] == "Which object?"
+    assert result.examples_used == len(load_examples())
+
+
+def test_chat_format_prepends_paired_tool_turns(class_svt):
+    seen = []
+    run_agent("Which object?", class_svt, _answer_immediately(seen),
+              verifier=_vision(), frames=FakeVideo(), examples=load_examples(),
+              examples_format="chat", max_examples=2)
+    msgs = seen[0]
+    assert msgs[1]["content"].startswith("Example question:")
+    assert msgs[-1] == {"role": "user", "content": "Which object?"}
+    assert sum(m["content"].startswith("Example question:")
+               for m in msgs if m["role"] == "user") == 2
+    for index, message in enumerate(msgs):
+        for call in message.get("tool_calls", []):
+            assert msgs[index + 1]["tool_call_id"] == call["id"]
+
+
+def test_submit_mode_examples_end_with_submit_answer(class_svt):
+    seen = []
+    run_agent("Which object?", class_svt, _answer_immediately(seen),
+              verifier=_vision(), frames=FakeVideo(), examples=load_examples(),
+              examples_format="chat", max_examples=1, answer_choices=["bag", "book"],
+              max_steps=1)
+    calls = [c["function"]["name"] for m in seen[0] for c in m.get("tool_calls", [])]
+    assert calls[-1] == "submit_answer"
+
+
+def test_video_only_run_drops_svt_examples():
+    seen = []
+    result = run_agent("What happens?", None, _answer_immediately(seen),
+                       verifier=_vision(), frames=FakeVideo(), examples=load_examples())
+    system = seen[0][0]["content"]
+    assert result.examples_used >= 1
+    assert "relate:" not in system and "query_svt:" not in system
+
+
+def test_no_crops_run_strips_crop_arguments(class_svt):
+    seen = []
+    run_agent("q", class_svt, _answer_immediately(seen), verifier=_vision(),
+              frames=FakeVideo(), examples=load_examples(), allow_crops=False)
+    assert '"crop"' not in seen[0][0]["content"]
+
+
+def test_examples_file_is_the_default_path():
+    assert DEFAULT_EXAMPLES.name == "examples.json" and DEFAULT_EXAMPLES.exists()

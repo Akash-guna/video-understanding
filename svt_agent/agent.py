@@ -5,6 +5,7 @@ import json
 import re
 from dataclasses import dataclass, field
 
+from . import examples as ex
 from .frames import FrameSource
 from .llm import CostLog
 from .prompts import planner_system
@@ -24,6 +25,7 @@ class AgentResult:
     cost: dict
     messages: list[dict] = field(default_factory=list)
     raw_answer: str | None = None
+    examples_used: int = 0
 
     def to_json(self, with_messages: bool = False) -> dict:
         d = {k: v for k, v in self.__dict__.items() if k != "messages"}
@@ -39,7 +41,10 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
               crop_side: int = 448, system_prompt: str | None = None,
               answer_choices: list[str] | None = None,
               allow_crops: bool = True,
-              max_images_sent: int | None = 15) -> AgentResult:
+              max_images_sent: int | None = 15,
+              examples: list[ex.Example] | None = None,
+              examples_format: str = "system",
+              max_examples: int | None = None) -> AgentResult:
     cost = CostLog()
     tb = ToolBox(svt, cost, frames=frames, verifier=verifier, enable_verify=verify,
                  frames_per_clip=frames_per_clip, crop_side=crop_side,
@@ -68,8 +73,21 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
             "visual tools disappear, but you may continue reasoning and calling SVT "
             "tools before submitting the best supported answer."
         )
+    if examples_format not in ex.FORMATS:
+        raise ValueError(f"examples_format must be one of {ex.FORMATS}")
+    available = {t["function"]["name"] for t in tb.specs()}
+    shown = ex.usable(examples or [], available, max_examples)
+    if not allow_crops:
+        shown = ex.without_crops(shown)
+    demo: list[dict] = []
+    if shown and examples_format == "system":
+        system += "\n\n" + ex.render_system(shown, submit=bool(answer_choices))
+    elif shown:
+        system += "\n\n" + ex.CHAT_NOTE
+        demo = ex.render_chat(shown, submit=bool(answer_choices))
     msgs: list[dict] = [
         {"role": "system", "content": system},
+        *demo,
         {"role": "user", "content": question},
     ]
     answer, raw_answer, stop = None, None, "max_steps"
@@ -136,7 +154,7 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
         question=question, answer=answer, steps=step, stop_reason=stop,
         queries=tb.queries, verifications=tb.verifications,
         video_inspections=tb.video_inspections, cost=cost.to_json(), messages=msgs,
-        raw_answer=raw_answer,
+        raw_answer=raw_answer, examples_used=len(shown),
     )
 
 

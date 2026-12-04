@@ -1,0 +1,166 @@
+{
+  "description": "Hand-written planner examples on made-up videos. Never copy questions, times or answers from evaluation videos. Results use the real compact tool formats.",
+  "examples": [
+    {
+      "note": "Unknown interacted object: one relate call, then inspect only the top separate time with a tight crop.",
+      "question": "Which object did the person put down?",
+      "steps": [
+        {
+          "note": "The object is unknown, so rank every class near the wrists once.",
+          "tool": "relate",
+          "args": {"source": {"entity": "person", "part": ".*_wrist"}, "target": ".*"},
+          "result": {"id": "r1", "more": true, "matches": [
+            {"class": "cup/glass/bottle", "at": [[12.4, 0.91], [3.1, 0.62]]},
+            {"class": "book", "at": [[20.5, 0.55]]},
+            {"class": "table", "at": [[12.6, 0.48]]}]}
+        },
+        {
+          "note": "Check the best candidate time only, cropped to the hand and object.",
+          "tool": "inspect_frames",
+          "args": {"at": [12.4], "ask": "Is the person putting this object down?",
+                   "crop": {"entities": ["person", "cup/glass/bottle"], "padding": 0.2}},
+          "result": {"answer": "The person is setting a glass down on the table.",
+                     "at": [12.4], "confidence": 0.85,
+                     "image_budget": {"used": 1, "remaining": 14, "limit": 15, "exhausted": false}}
+        }
+      ],
+      "answer": "cup/glass/bottle"
+    },
+    {
+      "note": "Appearance question: SVT finds when the object is visible; one cropped frame decides the attribute.",
+      "question": "What color is the towel?",
+      "steps": [
+        {
+          "tool": "query_svt",
+          "args": {"query": "when", "condition": {"op": "present", "entity": "towel"}},
+          "result": {"id": "r1", "more": false, "at": [[4.0, 9.5], [22.0, 25.0]]}
+        },
+        {
+          "note": "One frame from the middle of the longest visible interval is enough.",
+          "tool": "inspect_frames",
+          "args": {"at": [6.5], "ask": "What color is the towel?",
+                   "crop": {"entities": ["towel"], "padding": 0.2}},
+          "result": {"answer": "The towel is white.", "at": [6.5], "confidence": 0.9,
+                     "image_budget": {"used": 1, "remaining": 14, "limit": 15, "exhausted": false}}
+        }
+      ],
+      "answer": "white"
+    },
+    {
+      "note": "Counting an action: geometry over-counts contacts, so verify each candidate and count only confirmed ones.",
+      "question": "How many times does the person drink from the cup?",
+      "steps": [
+        {
+          "tool": "query_svt",
+          "args": {"query": "count",
+                   "condition": {"op": "lt",
+                                 "signal": {"op": "distance", "a": "person.right_wrist", "b": "cup/glass/bottle"},
+                                 "value": 25},
+                   "min_duration": 0.5, "merge_gap": 1.0},
+          "result": {"id": "r1", "more": false, "count": 3,
+                     "at": [[2.0, 4.5], [11.0, 11.8], [19.5, 22.0]]}
+        },
+        {
+          "note": "A hand near a cup is not drinking; ask vision about each candidate.",
+          "tool": "verify",
+          "args": {"result": "r1", "ask": "Is the person drinking from the cup?", "limit": 3},
+          "result": {"more": false, "verdicts": [
+            {"at": [1.5, 5.0], "answer": "yes", "confidence": 0.8},
+            {"at": [10.5, 12.3], "answer": "no", "confidence": 0.7},
+            {"at": [19.0, 22.5], "answer": "yes", "confidence": 0.85}],
+            "image_budget": {"used": 12, "remaining": 3, "limit": 15, "exhausted": false}}
+        }
+      ],
+      "answer": "2"
+    },
+    {
+      "note": "Ordering two events: answer the order from SVT times, then spend one image to confirm the action.",
+      "question": "Did the person open the refrigerator before or after sitting on the sofa?",
+      "steps": [
+        {
+          "tool": "query_svt",
+          "args": {"query": "first",
+                   "condition": {"op": "gt", "signal": {"op": "iou", "a": "person", "b": "sofa/couch"}, "value": 0.3},
+                   "min_duration": 1.0},
+          "result": {"id": "r1", "more": false, "at": [[18.2, 24.0]]}
+        },
+        {
+          "tool": "query_svt",
+          "args": {"query": "first",
+                   "condition": {"op": "lt",
+                                 "signal": {"op": "distance", "a": "person.right_wrist", "b": "refrigerator"},
+                                 "value": 20}},
+          "result": {"id": "r2", "more": false, "at": [[5.4, 7.1]]}
+        },
+        {
+          "note": "Hand-near-fridge at 5.4 s precedes sitting at 18.2 s; confirm it is an opening.",
+          "tool": "inspect_frames",
+          "args": {"at": [6.0], "ask": "Is the person opening the refrigerator?",
+                   "crop": {"entities": ["person", "refrigerator"], "padding": 0.2}},
+          "result": {"answer": "Yes, the person is pulling the refrigerator door open.",
+                     "at": [6.0], "confidence": 0.85,
+                     "image_budget": {"used": 1, "remaining": 14, "limit": 15, "exhausted": false}}
+        }
+      ],
+      "answer": "before"
+    },
+    {
+      "note": "The question's word is not an SVT class: map it to the closest listed class, and use a time window for 'at the end'.",
+      "question": "Is the person holding a mug at the end of the video?",
+      "steps": [
+        {
+          "note": "Check the class names; 'mug' may be listed under another name.",
+          "tool": "list_entities",
+          "args": {},
+          "result": {"entities": [
+            {"class": "person", "parts": ["left_wrist", "right_wrist", "nose"]},
+            {"class": "cup/glass/bottle"}, {"class": "table"}, {"class": "laptop"}]}
+        },
+        {
+          "tool": "get_video_info",
+          "args": {},
+          "result": {"duration": 31.0, "fps": 24.0, "size": [480, 360]}
+        },
+        {
+          "note": "A mug is a cup, so query cup/glass/bottle in the last five seconds.",
+          "tool": "query_svt",
+          "args": {"query": "when",
+                   "condition": {"op": "lt",
+                                 "signal": {"op": "distance", "a": "person.right_wrist", "b": "cup/glass/bottle"},
+                                 "value": 25},
+                   "window": [26.0, 31.0]},
+          "result": {"id": "r1", "more": false, "at": [[27.0, 31.0]]}
+        },
+        {
+          "tool": "inspect_frames",
+          "args": {"at": [30.0], "ask": "Is the person holding a mug?",
+                   "crop": {"entities": ["person", "cup/glass/bottle"], "padding": 0.2}},
+          "result": {"answer": "Yes, the person holds a mug in the right hand.",
+                     "at": [30.0], "confidence": 0.8,
+                     "image_budget": {"used": 1, "remaining": 14, "limit": 15, "exhausted": false}}
+        }
+      ],
+      "answer": "yes"
+    },
+    {
+      "note": "Whole-video activity: geometry cannot narrow it, so sample a few full frames once.",
+      "question": "What is the person doing in the video?",
+      "steps": [
+        {
+          "tool": "get_video_info",
+          "args": {},
+          "result": {"duration": 30.0, "fps": 30.0, "size": [640, 480]}
+        },
+        {
+          "note": "No temporal clue: four evenly spaced frames cover the clip.",
+          "tool": "inspect_interval",
+          "args": {"range": [0, 30], "n": 4, "ask": "What activity is the person doing?"},
+          "result": {"answer": "The person is sweeping the floor with a broom throughout.",
+                     "at": [0.0, 10.0, 20.0, 29.9], "confidence": 0.8,
+                     "image_budget": {"used": 4, "remaining": 11, "limit": 15, "exhausted": false}}
+        }
+      ],
+      "answer": "sweeping the floor"
+    }
+  ]
+}

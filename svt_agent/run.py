@@ -20,6 +20,7 @@ import json
 from pathlib import Path
 
 from .agent import run_agent
+from .examples import load_examples
 from .frames import VideoFrames, frame_source_for
 from .llm import OpenAIChat, Reply, ScriptedChat, ToolCall
 from .svt import SVT
@@ -31,7 +32,9 @@ def fake_models():
         "op": "distance", "a": "person_1.right_wrist", "b": "door_1"}}}
 
     def planner(msgs, tools):
-        n_tool = sum(m["role"] == "tool" for m in msgs)
+        # Count only this question's tool results, not those in chat-format examples.
+        last_user = max(i for i, m in enumerate(msgs) if m["role"] == "user")
+        n_tool = sum(m["role"] == "tool" for m in msgs[last_user:])
         if n_tool == 0:
             return Reply(None, [ToolCall("c1", "list_entities", "{}")])
         if n_tool == 1:
@@ -79,6 +82,14 @@ def main(argv=None):
         "--max-images-sent", type=int, default=15,
         help="hard image budget; SVT tools remain available after it is exhausted",
     )
+    ap.add_argument(
+        "--examples", default=None, metavar="PATH",
+        help="in-context example file (e.g. svt_agent/examples.json); omitted means none",
+    )
+    ap.add_argument("--examples-format", choices=["system", "chat"], default="system",
+                    help="render examples into the system prompt or as earlier chat turns")
+    ap.add_argument("--max-examples", type=int, default=None,
+                    help="show at most this many usable examples (default: all)")
     ap.add_argument("--trace", default=None, help="write the full trace JSON here")
     a = ap.parse_args(argv)
 
@@ -100,6 +111,10 @@ def main(argv=None):
             ap.error(f"cannot read --system-prompt '{prompt_path}': {e}")
         if not system_prompt:
             ap.error(f"--system-prompt '{prompt_path}' is empty")
+    try:
+        examples = load_examples(a.examples) if a.examples else None
+    except (OSError, ValueError) as e:
+        ap.error(f"cannot load --examples: {e}")
     video_path = a.video or (svt.video if svt is not None else None)
     frames = VideoFrames(video_path) if video_path else frame_source_for(svt) if svt else None
     if a.model == "fake":
@@ -116,7 +131,8 @@ def main(argv=None):
                     prompt_variant=a.prompt, verify=not a.no_verify, max_steps=a.max_steps,
                     frames_per_clip=a.frames_per_clip, crop_side=a.crop_side,
                     system_prompt=system_prompt, allow_crops=not a.no_crops,
-                    max_images_sent=a.max_images_sent)
+                    max_images_sent=a.max_images_sent, examples=examples,
+                    examples_format=a.examples_format, max_examples=a.max_examples)
     print("ANSWER:", res.answer)
     print("STOP:", res.stop_reason, "| steps:", res.steps)
     for q in res.queries:

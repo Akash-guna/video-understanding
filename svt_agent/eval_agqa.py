@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import os
 import random
@@ -27,6 +28,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .agent import AgentResult, run_agent
+from .examples import Example, load_examples
 from .frames import VideoFrames
 from .llm import OpenAIChat
 from .svt import SVT
@@ -347,6 +349,9 @@ def run_mode(
     answer_choices: list[str],
     allow_crops: bool,
     max_images_sent: int | None,
+    examples: list[Example] | None = None,
+    examples_format: str = "system",
+    max_examples: int | None = None,
 ) -> tuple[dict[str, Any], AgentResult | None]:
     started = time.monotonic()
     try:
@@ -366,6 +371,9 @@ def run_mode(
             answer_choices=answer_choices,
             allow_crops=allow_crops,
             max_images_sent=max_images_sent,
+            examples=examples,
+            examples_format=examples_format,
+            max_examples=max_examples,
         )
         return compact_metrics(result, gold, time.monotonic() - started), result
     except Exception as error:  # one failed sample must not stop a long benchmark
@@ -639,6 +647,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--svt-system-prompt")
     parser.add_argument("--video-system-prompt")
     parser.add_argument("--max-steps", type=int, default=10)
+    parser.add_argument("--examples", type=Path, default=None,
+                        help="in-context example file; each mode sees only examples whose "
+                             "tools it has")
+    parser.add_argument("--examples-format", choices=["system", "chat"], default="system")
+    parser.add_argument("--max-examples", type=int, default=None)
     parser.add_argument(
         "--max-images-sent", type=int, default=15,
         help="hard per-mode image budget; visual tools disappear when exhausted",
@@ -694,6 +707,14 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         "crop_side": args.crop_side,
         "allow_crops": not args.no_crops,
     }
+    if args.examples is not None:
+        # Added only when used, so manifests of earlier runs still match on resume.
+        config.update({
+            "examples": str(args.examples.resolve()),
+            "examples_sha256": hashlib.sha256(args.examples.read_bytes()).hexdigest(),
+            "examples_format": args.examples_format,
+            "max_examples": args.max_examples,
+        })
     manifest_path = args.out_dir / "manifest.json"
     if manifest_path.exists() and json.loads(manifest_path.read_text()) != config:
         raise ValueError(
@@ -736,6 +757,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     )
     verifier = OpenAIChat(args.base_url, args.model, thinking=False, max_tokens=256)
     svt_prompt = read_prompt(args.svt_system_prompt)
+    examples = load_examples(args.examples) if args.examples is not None else None
     video_prompt = read_prompt(args.video_system_prompt)
 
     print(
@@ -786,6 +808,9 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                 answer_choices=answer_choices,
                 allow_crops=not args.no_crops,
                 max_images_sent=args.max_images_sent,
+                examples=examples,
+                examples_format=args.examples_format,
+                max_examples=args.max_examples,
             )
             svt_metrics, svt_result = run_mode(
                 "svt", system_prompt=svt_prompt, **common

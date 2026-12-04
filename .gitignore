@@ -1,5 +1,5 @@
 # Downloaded datasets and generated experiment artifacts
-/data/
+/data
 /experiments/*/outputs/
 
 # Python

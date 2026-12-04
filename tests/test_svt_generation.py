@@ -85,3 +85,49 @@ def test_incomplete_or_old_output_is_not_a_resume_checkpoint(tmp_path):
 
     path.write_text('{"_meta":{"schema_version":"old","tracked":false,"complete":true}}\n')
     assert not is_complete_svt(path)
+
+
+def test_video_list_resolves_ids_and_names_and_reports_missing(tmp_path):
+    import pytest
+
+    from experiments.svt_generation.run import videos_from_list
+
+    videos = tmp_path / "videos"
+    videos.mkdir()
+    for name in ("AAAAA", "BBBBB", "CCCCC"):
+        (videos / f"{name}.mp4").write_bytes(b"")
+    listing = tmp_path / "list.txt"
+    listing.write_text("# comment\nBBBBB\nAAAAA.mp4\n\nBBBBB\n")
+    root, found = videos_from_list(videos, listing, "*.mp4")
+    assert root == videos.resolve()
+    assert [path.name for path in found] == ["AAAAA.mp4", "BBBBB.mp4"]
+
+    listing.write_text("AAAAA\nZZZZZ\n")
+    with pytest.raises(FileNotFoundError, match="1 listed videos are missing"):
+        videos_from_list(videos, listing, "*.mp4")
+
+
+def test_shards_are_disjoint_and_cover_every_video(tmp_path):
+    import pytest
+
+    from experiments.svt_generation.run import select_shard
+
+    videos = [tmp_path / f"{index:02d}.mp4" for index in range(10)]
+    shards = [select_shard(videos, index, 3) for index in range(3)]
+    assert sorted(path for shard in shards for path in shard) == videos
+    assert sum(len(shard) for shard in shards) == len(videos)
+    assert select_shard(videos[:2], 2, 3) == []
+    with pytest.raises(ValueError):
+        select_shard(videos, 3, 3)
+
+
+def test_empty_shard_exits_cleanly(tmp_path, capsys):
+    from experiments.svt_generation.run import main
+
+    videos = tmp_path / "videos"
+    videos.mkdir()
+    (videos / "ONLY1.mp4").write_bytes(b"")
+    code = main([str(videos), "--output-dir", str(tmp_path / "svt"),
+                 "--shard-index", "1", "--num-shards", "2"])
+    assert code == 0
+    assert "empty" in capsys.readouterr().out

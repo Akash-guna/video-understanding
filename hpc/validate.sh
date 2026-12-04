@@ -22,7 +22,8 @@ for a in "$@"; do
 done
 if [ "$CONTAINER" = 1 ]; then
   # same container command and image the HPC scripts use
-  eval "$(source hpc/common.sh && echo "CT=$CT SIF=$SIF SCRATCH_DIR=$SCRATCH_DIR")"
+  eval "$(source hpc/common.sh && echo "CT=$CT SIF=$SIF SCRATCH_DIR=$SCRATCH_DIR" \
+    && export -p | grep -E 'ENV_PYTHONUSERBASE=')"
   if ! command -v "$CT" >/dev/null 2>&1; then
     echo "neither apptainer nor singularity is on PATH; try 'module load apptainer' or run on a compute node" >&2
     exit 2

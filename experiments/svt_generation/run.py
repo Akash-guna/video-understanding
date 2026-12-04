@@ -54,6 +54,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--glob", default="*.mp4", help="Video glob for directory input.")
     parser.add_argument("--recursive", action="store_true")
     parser.add_argument("--max-videos", type=int)
+    parser.add_argument(
+        "--video-list", type=Path,
+        help="Text file of video ids or file names (one per line) to process from the "
+             "input directory instead of every video matching --glob.",
+    )
+    parser.add_argument(
+        "--num-shards", type=int, default=1,
+        help="Split the videos into this many interleaved shards (for parallel jobs).",
+    )
+    parser.add_argument(
+        "--shard-index", type=int, default=0,
+        help="Which shard this process handles, from 0 to --num-shards - 1.",
+    )
     parser.add_argument("--max-frames", type=int)
     parser.add_argument("--force", action="store_true", help="Regenerate completed outputs.")
     parser.add_argument("--fail-fast", action="store_true")
@@ -125,6 +138,34 @@ def discover_videos(path: Path, pattern: str, recursive: bool) -> tuple[Path, li
     return source, sorted(item.resolve() for item in iterator if item.is_file())
 
 
+def videos_from_list(path: Path, video_list: Path, pattern: str) -> tuple[Path, list[Path]]:
+    """Resolve listed ids or file names inside the input directory."""
+
+    root = path.expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError("--video-list requires a directory input")
+    suffix = Path(pattern).suffix or ".mp4"
+    names = [line.strip() for line in video_list.read_text(encoding="utf-8").splitlines()]
+    videos, missing = [], []
+    for name in dict.fromkeys(name for name in names if name and not name.startswith("#")):
+        candidate = root / (name if Path(name).suffix else f"{name}{suffix}")
+        (videos if candidate.is_file() else missing).append(candidate.resolve())
+    if missing:
+        shown = ", ".join(item.name for item in missing[:5])
+        raise FileNotFoundError(f"{len(missing)} listed videos are missing under {root}: {shown}")
+    return root, sorted(videos)
+
+
+def select_shard(videos: list[Path], shard_index: int, num_shards: int) -> list[Path]:
+    """Interleaved shard so each shard gets a similar mix of video lengths."""
+
+    if num_shards < 1:
+        raise ValueError("--num-shards must be at least 1")
+    if not 0 <= shard_index < num_shards:
+        raise ValueError("--shard-index must be between 0 and --num-shards - 1")
+    return videos[shard_index::num_shards]
+
+
 def output_for(video: Path, input_root: Path, output_root: Path) -> Path:
     relative = video.relative_to(input_root)
     return output_root / relative.parent / f"{video.stem}.svt.jsonl"
@@ -134,7 +175,16 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.no_objects and args.no_pose:
         raise ValueError("At least one of object or pose detection must be enabled.")
-    input_root, videos = discover_videos(args.input, args.glob, args.recursive)
+    if args.video_list is not None:
+        input_root, videos = videos_from_list(args.input, args.video_list, args.glob)
+    else:
+        input_root, videos = discover_videos(args.input, args.glob, args.recursive)
+    if not videos:
+        raise ValueError(f"No videos matched {args.glob!r} under {args.input}")
+    videos = select_shard(videos, args.shard_index, args.num_shards)
+    if not videos:
+        print(f"Shard {args.shard_index}/{args.num_shards} is empty; nothing to do.")
+        return 0
     if args.max_videos is not None:
         if args.max_videos < 1:
             raise ValueError("--max-videos must be at least 1")

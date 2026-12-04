@@ -5,7 +5,11 @@
 export SCRATCH_DIR="${SCRATCH_DIR:-/scratch/$USER}"
 # where this repo lives; defaults to wherever this file is, so the clone's folder name doesn't matter
 export PROJ_DIR="${PROJ_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
-export HF_HOME="${HF_HOME:-$SCRATCH_DIR/hf}"                    # model weights cache
+# Cache locations owned by this project. They are set unconditionally, not taken from the
+# shell, because a shell may export HF_HOME/TORCH_HOME for another project (e.g. from
+# ~/.bashrc) and every job inherits them. Override only with the VU_* names.
+export HF_HOME="${VU_HF_HOME:-$SCRATCH_DIR/hf}"                 # LLM weights (vLLM runs offline)
+export TORCH_HOME="${VU_TORCH_HOME:-$PROJ_DIR/data/model_cache/rtmlib}"   # pose-model weights
 export SIF="${SIF:-$SCRATCH_DIR/containers/vllm-openai.sif}"    # vLLM container image
 # Pin a vLLM release once you find one that serves Qwen3.8 on A100; "latest" is a moving target.
 export VLLM_IMAGE="${VLLM_IMAGE:-docker://vllm/vllm-openai:latest}"
@@ -13,6 +17,37 @@ export VLLM_IMAGE="${VLLM_IMAGE:-docker://vllm/vllm-openai:latest}"
 # Apptainer on most clusters; older ones call it singularity.
 if command -v apptainer >/dev/null 2>&1; then CT=apptainer; else CT=singularity; fi
 export CT
+
+# Packages that setup.sh adds to the container with `pip install --user` (PyAV, wandb) go to
+# this project-only folder instead of ~/.local: ~/.local is read by every Python of the same
+# version on the cluster, other projects' conda environments included, and packages there
+# take priority over an environment's own. The container sees it as PYTHONUSERBASE.
+# Ultralytics keeps one settings file per user (~/.config/Ultralytics) whose weights_dir is
+# fixed by whichever project first ran it. Give this project its own, so the YOLO-World CLIP
+# weights stay in data/model_cache/ (see hpc/cache_detector_weights.py).
+export YOLO_CONFIG_DIR="${YOLO_CONFIG_DIR:-$PROJ_DIR/data/model_cache/ultralytics_config}"
+
+export CONTAINER_PYUSER="${CONTAINER_PYUSER:-$SCRATCH_DIR/video-understanding-pyuser}"
+if [ "$CT" = apptainer ]; then
+  export APPTAINERENV_PYTHONUSERBASE="$CONTAINER_PYUSER"
+else
+  export SINGULARITYENV_PYTHONUSERBASE="$CONTAINER_PYUSER"
+fi
+
+# ONNX Runtime's CUDA provider (pose estimation) loads CUDA and cuDNN by name from the
+# loader path. PyTorch's pip wheels ship those libraries under site-packages/nvidia/*/lib,
+# which is not on that path, so without this ONNX Runtime silently falls back to the CPU.
+# Usage: use_pip_cuda_libs <python>
+use_pip_cuda_libs() {
+  local dirs
+  dirs=$("$1" -c 'import glob, os, sysconfig
+print(":".join(sorted(glob.glob(os.path.join(sysconfig.get_paths()["purelib"], "nvidia", "*", "lib")))))' 2>/dev/null)
+  if [ -n "$dirs" ]; then
+    export LD_LIBRARY_PATH="$dirs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  else
+    echo "warning: no pip CUDA libraries found for $1; ONNX Runtime may run on CPU" >&2
+  fi
+}
 
 # ---- model presets -------------------------------------------------------
 # MODEL_KEY picks the weights and the vLLM flags. Add rows as you go.

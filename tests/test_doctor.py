@@ -202,3 +202,25 @@ def test_container_gpu_probe_uses_nv(doctor, monkeypatch, tmp_path):
     doctor.check_gpu_execution(out, gpu=True)
     assert "--nv" in calls[-1]
     assert {c.name: c.status for c in out}["vLLM container PyTorch on GPU"] == "OK"
+
+
+def test_pose_fallback_names_the_missing_library(doctor, monkeypatch, tmp_path):
+    _sized(tmp_path / "hub" / "checkpoints" / "pose.onnx", 10)
+    monkeypatch.setenv("TORCH_HOME", str(tmp_path))
+    monkeypatch.setattr(doctor, "visible_gpus", lambda: ["GPU 0: A100"])
+    monkeypatch.setattr(doctor, "SVT_PYTHON", Path(sys.executable))
+    monkeypatch.setattr(doctor, "container_tool", lambda: None)
+    stderr = ("[E:onnxruntime] Failed to load library .../libonnxruntime_providers_cuda.so "
+              "with error: libcurand.so.10: cannot open shared object file: No such file")
+
+    def fake_run(cmd, timeout=600, env=None):
+        if env and "DOCTOR_ONNX_MODELS" in env:
+            probe = {"torch": "ok", "yolo": "cuda", "onnx:pose.onnx": "CPUExecutionProvider"}
+            return 0, json.dumps(probe), stderr
+        return 0, "", ""
+
+    monkeypatch.setattr(doctor, "run", fake_run)
+    out = []
+    doctor.check_gpu_execution(out, gpu=True)
+    pose = next(c for c in out if c.name == "pose model pose.onnx on GPU")
+    assert pose.status == "FAIL" and "libcurand.so.10" in pose.detail

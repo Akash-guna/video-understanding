@@ -440,7 +440,12 @@ if weights:  # object detection, the way the generator runs it (device 0)
         from ultralytics import YOLOWorld
         model = YOLOWorld(weights)
         model.predict(np.zeros((640, 640, 3), dtype=np.uint8), device=0, verbose=False)
-        out["yolo"] = next(model.model.parameters()).device.type
+        # predict() runs a copy of the network held by the predictor; check that one
+        backend = model.predictor.model
+        device = getattr(backend, "device", None)
+        if device is None:
+            device = next(backend.parameters()).device
+        out["yolo"] = torch.device(device).type
     except Exception as error:
         out["yolo"] = "ERROR " + repr(error)[:300]
 for path in filter(None, os.environ.get("DOCTOR_ONNX_MODELS", "").split(os.pathsep)):
@@ -514,14 +519,17 @@ def check_gpu_execution(out: list, gpu: bool) -> None:
                 out.append(Check(OK if on_gpu else FAIL, "YOLO-World on GPU",
                                  "ran one frame on cuda" if on_gpu else found["yolo"],
                                  "see the PyTorch line above"))
+            missing = sorted(set(re.findall(r"error: (\S+?): cannot open shared object file",
+                                            stderr)))
             onnx_results = {k[5:]: v for k, v in found.items() if k.startswith("onnx:")}
             if not onnx_results:
                 out.append(Check(FAIL, "pose models on GPU", "not tested: no cached ONNX models",
                                  "python hpc/cache_detector_weights.py"))
             for name, provider in onnx_results.items():
                 on_gpu = provider == "CUDAExecutionProvider"
+                why = f" (could not load {', '.join(missing)})" if missing else ""
                 out.append(Check(OK if on_gpu else FAIL, f"pose model {name} on GPU",
-                                 provider if on_gpu else f"fell back to {provider}",
+                                 provider if on_gpu else f"fell back to {provider}{why}",
                                  "ONNX Runtime cannot load CUDA/cuDNN: hpc/common.sh "
                                  "use_pip_cuda_libs must find site-packages/nvidia/*/lib, and "
                                  "onnxruntime-gpu must target torch's CUDA major version"))

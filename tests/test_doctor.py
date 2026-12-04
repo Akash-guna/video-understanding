@@ -116,3 +116,14 @@ def test_gpu_flag_without_a_gpu_fails_clearly(doctor, monkeypatch):
     doctor.check_svt_env(out, quick=False, gpu=True)
     cuda = next(check for check in out if check.name == "CUDA for detectors")
     assert cuda.status == "FAIL" and "no GPU" in cuda.detail
+
+
+def test_user_site_packages_are_reported(doctor, monkeypatch, tmp_path):
+    monkeypatch.setattr(doctor.Path, "home", lambda: tmp_path)
+    out = []
+    doctor.check_user_site(out)
+    assert out[0].status == "OK"
+    (tmp_path / ".local/lib/python3.12/site-packages/protobuf-5.0.dist-info").mkdir(parents=True)
+    out = []
+    doctor.check_user_site(out)
+    assert out[0].status == "WARN" and "protobuf" in out[0].detail

@@ -23,21 +23,22 @@ if [ ! -f "$SIF" ]; then
   mkdir -p "$APPTAINER_CACHEDIR" "$APPTAINER_TMPDIR"
   $CT pull "$SIF" "$VLLM_IMAGE"
 fi
-$CT exec "$SIF" python3 -c "import vllm, openai, pydantic; print('vllm', vllm.__version__)"
+$CT exec -B "$SCRATCH_DIR" "$SIF" python3 -c "import vllm, openai, pydantic; print('vllm', vllm.__version__)"
 
+mkdir -p "$CONTAINER_PYUSER"   # --user installs land here, not in ~/.local (see common.sh)
 # Video-only agent support. Install the declared decoder persistently in the user's home;
 # --no-deps avoids changing the container's NumPy/PyTorch stack.
-if ! $CT exec "$SIF" python3 -c "import av" >/dev/null 2>&1; then
+if ! $CT exec -B "$SCRATCH_DIR" "$SIF" python3 -c "import av" >/dev/null 2>&1; then
   echo "installing PyAV for direct video inspection"
-  $CT exec "$SIF" python3 -m pip install --user --no-deps "av>=14"
+  $CT exec -B "$SCRATCH_DIR" "$SIF" python3 -m pip install --user --no-deps "av>=14"
 fi
-$CT exec "$SIF" python3 -c "import av; print('PyAV', av.__version__)"
+$CT exec -B "$SCRATCH_DIR" "$SIF" python3 -c "import av; print('PyAV', av.__version__)"
 
 # Optional paired-evaluation dashboard support. The evaluator imports this only
 # when --wandb-project is supplied.
-if ! $CT exec "$SIF" python3 -c "import wandb" >/dev/null 2>&1; then
+if ! $CT exec -B "$SCRATCH_DIR" "$SIF" python3 -c "import wandb" >/dev/null 2>&1; then
   echo "installing Weights & Biases evaluation logging"
-  $CT exec "$SIF" python3 -m pip install --user "wandb>=0.18"
+  $CT exec -B "$SCRATCH_DIR" "$SIF" python3 -m pip install --user "wandb>=0.18"
 fi
 
 # 2) weights (compute nodes run with HF_HUB_OFFLINE=1, so download here)

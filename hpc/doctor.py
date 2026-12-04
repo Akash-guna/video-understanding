@@ -30,6 +30,8 @@ USER = os.environ.get("USER") or getpass.getuser()
 SCRATCH_DIR = Path(os.environ.get("SCRATCH_DIR", f"/scratch/{USER}"))
 HF_HOME = Path(os.environ.get("HF_HOME", SCRATCH_DIR / "hf"))
 SIF = Path(os.environ.get("SIF", SCRATCH_DIR / "containers" / "vllm-openai.sif"))
+CONTAINER_PYUSER = Path(os.environ.get(
+    "CONTAINER_PYUSER", SCRATCH_DIR / "video-understanding-pyuser"))
 SVT_PYTHON = Path(os.environ.get(
     "SVT_PYTHON", SCRATCH_DIR / "conda-envs" / "svt-generation" / "bin" / "python"))
 AGQA = ROOT / "data" / "agqa"
@@ -86,10 +88,11 @@ class Report:
         return "\n".join(lines)
 
 
-def run(cmd: list, timeout: int = 600) -> tuple:
+def run(cmd: list, timeout: int = 600, env: dict | None = None) -> tuple:
     """(returncode, stdout, stderr); returncode 127 if the program is missing."""
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                              env=None if env is None else {**os.environ, **env})
         return proc.returncode, proc.stdout, proc.stderr
     except FileNotFoundError:
         return 127, "", f"{cmd[0]} not found"
@@ -162,6 +165,26 @@ def check_cache_variables(out: list) -> None:
                              f"before submitting (unset {name}) or remove it from ~/.bashrc"))
 
 
+def check_user_site(out: list) -> None:
+    """Packages in ~/.local/lib/pythonX.Y are imported by every Python X.Y that has user
+    site-packages enabled (conda environments included) and win over its own packages."""
+    local = Path.home() / ".local" / "lib"
+    found = []
+    for site in sorted(local.glob("python3*/site-packages")):
+        names = sorted({p.name.split("-")[0].lower() for p in site.glob("*.dist-info")})
+        if names:
+            found.append(f"{site.parent.name}: {len(names)} packages "
+                         f"({', '.join(names[:8])}{', ...' if len(names) > 8 else ''})")
+    if found:
+        out.append(Check(WARN, "packages in ~/.local", "; ".join(found),
+                         "these shadow packages in every environment of that Python version; "
+                         "if a project did not put them there on purpose, list them with "
+                         "python3.X -m pip list --user and remove with pip uninstall"))
+    else:
+        out.append(Check(OK, "packages in ~/.local", "none (no cross-project interference)"))
+    out.append(Check(OK, "container --user packages", f"go to {CONTAINER_PYUSER}"))
+
+
 def check_tools(out: list) -> None:
     hints = {"sbatch": "run the doctor on the cluster (login or compute node)",
              "curl": "module load curl", "unzip": "module avail unzip, then module load it",
@@ -210,7 +233,11 @@ def check_container(out: list, quick: bool) -> None:
         out.append(Check(SKIP, "container packages",
                          "--quick" if quick else "no apptainer/singularity"))
         return
-    code, stdout, stderr = run([ct, "exec", str(SIF), "python3", "-c", CONTAINER_PROBE])
+    # Same as hpc/common.sh: --user packages live in CONTAINER_PYUSER, not ~/.local.
+    prefix = "APPTAINERENV_" if Path(ct).name == "apptainer" else "SINGULARITYENV_"
+    bind = ["-B", str(SCRATCH_DIR)] if SCRATCH_DIR.exists() else []
+    code, stdout, stderr = run([ct, "exec", *bind, str(SIF), "python3", "-c", CONTAINER_PROBE],
+                               env={f"{prefix}PYTHONUSERBASE": str(CONTAINER_PYUSER)})
     try:
         found = json.loads(stdout.strip().splitlines()[-1])
     except (IndexError, json.JSONDecodeError):
@@ -488,6 +515,7 @@ def main(argv: list | None = None) -> int:
     check_repo(report.section("Repository"))
     check_tools(report.section("Cluster tools and disk"))
     check_cache_variables(report.section("Cache locations from your shell"))
+    check_user_site(report.section("Shared Python packages"))
     check_container(report.section("vLLM container (planner / verifier)"), args.quick)
     check_llm_weights(report.section(f"LLM weights in {HF_HOME}"))
     check_svt_env(report.section("SVT generation environment"), args.quick, args.gpu)

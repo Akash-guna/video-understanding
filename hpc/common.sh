@@ -14,6 +14,17 @@ export VLLM_IMAGE="${VLLM_IMAGE:-docker://vllm/vllm-openai:latest}"
 if command -v apptainer >/dev/null 2>&1; then CT=apptainer; else CT=singularity; fi
 export CT
 
+# Packages that setup.sh adds to the container with `pip install --user` (PyAV, wandb) go to
+# this project-only folder instead of ~/.local: ~/.local is read by every Python of the same
+# version on the cluster, other projects' conda environments included, and packages there
+# take priority over an environment's own. The container sees it as PYTHONUSERBASE.
+export CONTAINER_PYUSER="${CONTAINER_PYUSER:-$SCRATCH_DIR/video-understanding-pyuser}"
+if [ "$CT" = apptainer ]; then
+  export APPTAINERENV_PYTHONUSERBASE="$CONTAINER_PYUSER"
+else
+  export SINGULARITYENV_PYTHONUSERBASE="$CONTAINER_PYUSER"
+fi
+
 # ---- model presets -------------------------------------------------------
 # MODEL_KEY picks the weights and the vLLM flags. Add rows as you go.
 # All presets are sized for ONE A100 40 GB.

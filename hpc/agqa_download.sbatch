@@ -25,6 +25,8 @@
 set -euo pipefail
 # sbatch runs a copy of this script, so locate the repo via the submit dir.
 cd "${SLURM_SUBMIT_DIR:-$(dirname "$0")/..}"
+[ -f hpc/agqa_guard.sh ] || { echo "error: submit from the repository root (no hpc/ in $PWD)" >&2; exit 1; }
+source hpc/agqa_guard.sh
 
 WHAT="${1:?usage: agqa_download.sbatch videos|questions|action_genome}"
 ROOT=data/agqa

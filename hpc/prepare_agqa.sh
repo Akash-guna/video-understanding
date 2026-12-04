@@ -29,6 +29,7 @@
 # Prerequisites: bash hpc/setup.sh (container) and bash hpc/setup_svt_env.sh (detectors).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source hpc/agqa_guard.sh
 source hpc/common.sh
 mkdir -p logs data/agqa
 

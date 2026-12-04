@@ -39,13 +39,6 @@ fi
 "$PY" -m pip install "gdown>=5"
 
 # Fetch the weights now, since GPU nodes may have no internet. They are cached under
-# data/model_cache/ in this repository (CLIP text weights go to ~/.cache).
-"$PY" - <<'PY'
-from experiments.object_detection.detector import load_object_detector
-from experiments.skeleton_detector.detector import load_pose_engine
-
-load_object_detector()
-load_pose_engine(runtime="rtmlib", device="cpu")
-print("detector and pose weights cached")
-PY
+# data/model_cache/ with this project's own Ultralytics settings (YOLO_CONFIG_DIR).
+"$PY" hpc/cache_detector_weights.py
 echo "SVT environment ready: $PY"

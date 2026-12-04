@@ -127,3 +127,24 @@ def test_user_site_packages_are_reported(doctor, monkeypatch, tmp_path):
     out = []
     doctor.check_user_site(out)
     assert out[0].status == "WARN" and "protobuf" in out[0].detail
+
+
+def test_clip_is_found_through_project_ultralytics_settings(doctor, monkeypatch, tmp_path):
+    root = tmp_path / "repo"
+    monkeypatch.setattr(doctor, "ROOT", root)
+    monkeypatch.delenv("YOLO_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("TORCH_HOME", raising=False)
+    out = []
+    doctor.check_detector_weights(out)
+    assert {c.name: c.status for c in out}["project Ultralytics settings"] == "FAIL"
+
+    weights = root / "data/model_cache/ultralytics"
+    settings = root / "data/model_cache/ultralytics_config/Ultralytics/settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(json.dumps({"weights_dir": str(weights)}))
+    _sized(weights / "clip" / "ViT-B-32.pt", 10)
+    out = []
+    doctor.check_detector_weights(out)
+    statuses = {c.name: c.status for c in out}
+    assert statuses["project Ultralytics settings"] == "OK"
+    assert statuses["CLIP text encoder (YOLO-World)"] == "OK"

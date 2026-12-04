@@ -151,7 +151,8 @@ def check_cache_variables(out: list) -> None:
     defaults = {
         "HF_HOME": (SCRATCH_DIR / "hf", "LLM weights; vLLM runs offline, so they must be here"),
         "TORCH_HOME": (ROOT / "data" / "model_cache" / "rtmlib", "pose-model weights"),
-        "XDG_CACHE_HOME": (Path.home() / ".cache", "CLIP text-encoder weights"),
+        "YOLO_CONFIG_DIR": (ROOT / "data" / "model_cache" / "ultralytics_config",
+                            "Ultralytics settings, which decide where CLIP weights go"),
     }
     for name, (default, used_for) in defaults.items():
         value = os.environ.get(name)
@@ -392,20 +393,33 @@ def check_svt_env(out: list, quick: bool, gpu: bool) -> None:
 
 
 def check_detector_weights(out: list) -> None:
+    fix = ("source hpc/common.sh && $SCRATCH_DIR/conda-envs/svt-generation/bin/python "
+           "hpc/cache_detector_weights.py   (on a login node; GPU nodes may lack internet)")
     yolo = ROOT / "data" / "model_cache" / "ultralytics" / "yolov8s-worldv2.pt"
     out.append(Check(OK if yolo.exists() else FAIL, "YOLO-World weights",
-                     str(yolo) if yolo.exists() else f"{yolo} missing",
-                     "bash hpc/setup_svt_env.sh (caches weights; GPU nodes may lack internet)"))
+                     str(yolo) if yolo.exists() else f"{yolo} missing", fix))
     pose_dir = Path(os.environ.get("TORCH_HOME", ROOT / "data" / "model_cache" / "rtmlib"))
     onnx = list((pose_dir / "hub" / "checkpoints").glob("*.onnx"))
     out.append(Check(OK if len(onnx) >= 2 else FAIL, "RTMPose + person detector weights",
-                     f"{len(onnx)} ONNX files in {pose_dir / 'hub' / 'checkpoints'}",
-                     "bash hpc/setup_svt_env.sh"))
-    clip_dir = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "clip"
-    clip = list(clip_dir.glob("*.pt"))
-    out.append(Check(OK if clip else WARN, "CLIP text encoder (YOLO-World)",
-                     ", ".join(p.name for p in clip) or f"nothing in {clip_dir}",
-                     "bash hpc/setup_svt_env.sh; without it GPU nodes need internet"))
+                     f"{len(onnx)} ONNX files in {pose_dir / 'hub' / 'checkpoints'}", fix))
+
+    # YOLO-World's CLIP text encoder goes to <weights_dir>/clip, where weights_dir comes
+    # from this project's Ultralytics settings (YOLO_CONFIG_DIR, set by hpc/common.sh).
+    config_dir = Path(os.environ.get(
+        "YOLO_CONFIG_DIR", ROOT / "data" / "model_cache" / "ultralytics_config"))
+    settings = config_dir / "Ultralytics" / "settings.json"
+    try:
+        weights_dir = Path(json.loads(settings.read_text())["weights_dir"])
+    except (OSError, ValueError, KeyError):
+        out.append(Check(FAIL, "project Ultralytics settings", f"{settings} missing", fix))
+        return
+    expected = ROOT / "data" / "model_cache" / "ultralytics"
+    out.append(Check(OK if weights_dir == expected else WARN, "project Ultralytics settings",
+                     f"weights_dir = {weights_dir}",
+                     "" if weights_dir == expected else fix))
+    clip = sorted(p.name for p in (weights_dir / "clip").glob("*.pt"))
+    out.append(Check(OK if clip else FAIL, "CLIP text encoder (YOLO-World)",
+                     ", ".join(clip) if clip else f"nothing in {weights_dir / 'clip'}", fix))
 
 
 # ------------------------------------------------------------------------- AGQA data

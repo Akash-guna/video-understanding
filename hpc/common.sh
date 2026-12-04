@@ -18,6 +18,11 @@ export CT
 # this project-only folder instead of ~/.local: ~/.local is read by every Python of the same
 # version on the cluster, other projects' conda environments included, and packages there
 # take priority over an environment's own. The container sees it as PYTHONUSERBASE.
+# Ultralytics keeps one settings file per user (~/.config/Ultralytics) whose weights_dir is
+# fixed by whichever project first ran it. Give this project its own, so the YOLO-World CLIP
+# weights stay in data/model_cache/ (see hpc/cache_detector_weights.py).
+export YOLO_CONFIG_DIR="${YOLO_CONFIG_DIR:-$PROJ_DIR/data/model_cache/ultralytics_config}"
+
 export CONTAINER_PYUSER="${CONTAINER_PYUSER:-$SCRATCH_DIR/video-understanding-pyuser}"
 if [ "$CT" = apptainer ]; then
   export APPTAINERENV_PYTHONUSERBASE="$CONTAINER_PYUSER"

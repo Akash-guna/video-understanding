@@ -33,6 +33,8 @@ LIST=data/agqa/svt_videos.txt
 echo "shard $SHARD of $NUM_SHARDS on $(hostname)"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
 export PYTHONUNBUFFERED=1
+# This project's Ultralytics settings, so CLIP is read from data/model_cache/ (no download).
+"$SVT_PYTHON" hpc/cache_detector_weights.py --settings-only
 
 "$SVT_PYTHON" -m experiments.svt_generation.run data/agqa/videos \
   --video-list "$LIST" \

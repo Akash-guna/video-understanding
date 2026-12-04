@@ -9,8 +9,8 @@ Run from the repository root with any Python 3.7+ (standard library only):
 
 Each line is OK, WARN (works, but worth a look), FAIL (something a job needs is missing or
 broken) or SKIP, followed by how to fix it. Exits 1 when anything FAILs.
-Paths follow hpc/common.sh and can be overridden the same way: SCRATCH_DIR, HF_HOME, SIF,
-SVT_PYTHON.
+Paths follow hpc/common.sh and can be overridden the same way: SCRATCH_DIR, VU_HF_HOME,
+VU_TORCH_HOME, SIF, SVT_PYTHON.
 """
 from __future__ import annotations
 
@@ -28,7 +28,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 USER = os.environ.get("USER") or getpass.getuser()
 SCRATCH_DIR = Path(os.environ.get("SCRATCH_DIR", f"/scratch/{USER}"))
-HF_HOME = Path(os.environ.get("HF_HOME", SCRATCH_DIR / "hf"))
+# Same rule as hpc/common.sh: the shell's HF_HOME/TORCH_HOME are ignored on purpose.
+HF_HOME = Path(os.environ.get("VU_HF_HOME", SCRATCH_DIR / "hf"))
+TORCH_HOME = Path(os.environ.get("VU_TORCH_HOME", ROOT / "data" / "model_cache" / "rtmlib"))
 SIF = Path(os.environ.get("SIF", SCRATCH_DIR / "containers" / "vllm-openai.sif"))
 CONTAINER_PYUSER = Path(os.environ.get(
     "CONTAINER_PYUSER", SCRATCH_DIR / "video-understanding-pyuser"))
@@ -146,24 +148,16 @@ def check_repo(out: list) -> None:
 
 
 def check_cache_variables(out: list) -> None:
-    """Cache locations exported by the shell are inherited by every job (sbatch exports
-    the environment), so a value set for another project silently redirects this one."""
-    defaults = {
-        "HF_HOME": (SCRATCH_DIR / "hf", "LLM weights; vLLM runs offline, so they must be here"),
-        "TORCH_HOME": (ROOT / "data" / "model_cache" / "rtmlib", "pose-model weights"),
-        "YOLO_CONFIG_DIR": (ROOT / "data" / "model_cache" / "ultralytics_config",
-                            "Ultralytics settings, which decide where CLIP weights go"),
-    }
-    for name, (default, used_for) in defaults.items():
-        value = os.environ.get(name)
-        if not value:
-            out.append(Check(OK, name, f"not set; using {default}"))
-        elif Path(value).expanduser().resolve() == default.resolve():
-            out.append(Check(OK, name, value))
-        else:
-            out.append(Check(WARN, name, f"set by your shell to {value} ({used_for})",
-                             f"jobs inherit it; if it belongs to another project, unset it "
-                             f"before submitting (unset {name}) or remove it from ~/.bashrc"))
+    """hpc/common.sh sets this project's caches itself, so values the shell exports for other
+    projects are harmless; report them so it is clear which location each job uses."""
+    project = {"HF_HOME": (HF_HOME, "LLM weights"), "TORCH_HOME": (TORCH_HOME, "pose weights"),
+               "YOLO_CONFIG_DIR": (ROOT / "data" / "model_cache" / "ultralytics_config",
+                                   "Ultralytics settings")}
+    for name, (path, used_for) in project.items():
+        shell = os.environ.get(name)
+        note = f"; your shell's {shell} is ignored by this project" if shell and \
+            Path(shell).expanduser().resolve() != path.resolve() else ""
+        out.append(Check(OK, name, f"{path} ({used_for}){note}"))
 
 
 def check_user_site(out: list) -> None:
@@ -262,7 +256,7 @@ def check_container(out: list, quick: bool) -> None:
     if shadowed:
         out.append(Check(FAIL, "container packages overridden", "; ".join(shadowed),
                          f"packages in {CONTAINER_PYUSER} replace the container's own and can "
-                         f"break vLLM: rm -rf {CONTAINER_PYUSER} && env -u HF_HOME bash "
+                         f"break vLLM: rm -rf {CONTAINER_PYUSER} && bash "
                          "hpc/setup.sh"))
     else:
         out.append(Check(OK, "container packages overridden", "none"))
@@ -346,8 +340,7 @@ def pip_cuda_lib_path() -> str:
 
 
 def pose_weights_dir() -> Path:
-    base = Path(os.environ.get("TORCH_HOME", ROOT / "data" / "model_cache" / "rtmlib"))
-    return base / "hub" / "checkpoints"
+    return TORCH_HOME / "hub" / "checkpoints"
 
 
 def check_svt_env(out: list, quick: bool) -> None:
@@ -398,10 +391,9 @@ def check_detector_weights(out: list) -> None:
     yolo = ROOT / "data" / "model_cache" / "ultralytics" / "yolov8s-worldv2.pt"
     out.append(Check(OK if yolo.exists() else FAIL, "YOLO-World weights",
                      str(yolo) if yolo.exists() else f"{yolo} missing", fix))
-    pose_dir = Path(os.environ.get("TORCH_HOME", ROOT / "data" / "model_cache" / "rtmlib"))
-    onnx = list((pose_dir / "hub" / "checkpoints").glob("*.onnx"))
+    onnx = list(pose_weights_dir().glob("*.onnx"))
     out.append(Check(OK if len(onnx) >= 2 else FAIL, "RTMPose + person detector weights",
-                     f"{len(onnx)} ONNX files in {pose_dir / 'hub' / 'checkpoints'}", fix))
+                     f"{len(onnx)} ONNX files in {pose_weights_dir()}", fix))
 
     # YOLO-World's CLIP text encoder goes to <weights_dir>/clip, where weights_dir comes
     # from this project's Ultralytics settings (YOLO_CONFIG_DIR, set by hpc/common.sh).

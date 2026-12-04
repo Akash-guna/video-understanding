@@ -5,7 +5,11 @@
 export SCRATCH_DIR="${SCRATCH_DIR:-/scratch/$USER}"
 # where this repo lives; defaults to wherever this file is, so the clone's folder name doesn't matter
 export PROJ_DIR="${PROJ_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
-export HF_HOME="${HF_HOME:-$SCRATCH_DIR/hf}"                    # model weights cache
+# Cache locations owned by this project. They are set unconditionally, not taken from the
+# shell, because a shell may export HF_HOME/TORCH_HOME for another project (e.g. from
+# ~/.bashrc) and every job inherits them. Override only with the VU_* names.
+export HF_HOME="${VU_HF_HOME:-$SCRATCH_DIR/hf}"                 # LLM weights (vLLM runs offline)
+export TORCH_HOME="${VU_TORCH_HOME:-$PROJ_DIR/data/model_cache/rtmlib}"   # pose-model weights
 export SIF="${SIF:-$SCRATCH_DIR/containers/vllm-openai.sif}"    # vLLM container image
 # Pin a vLLM release once you find one that serves Qwen3.8 on A100; "latest" is a moving target.
 export VLLM_IMAGE="${VLLM_IMAGE:-docker://vllm/vllm-openai:latest}"

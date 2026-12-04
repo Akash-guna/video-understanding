@@ -100,14 +100,13 @@ def test_llm_presets_come_from_common_sh(doctor):
     assert set(doctor.DEFAULT_LLMS) <= set(presets)
 
 
-def test_cache_variable_from_another_project_warns(doctor, monkeypatch, tmp_path):
+def test_cache_variables_from_another_project_are_ignored(doctor, monkeypatch, tmp_path):
     monkeypatch.setenv("HF_HOME", str(tmp_path / "other-project" / "hf"))
-    monkeypatch.delenv("TORCH_HOME", raising=False)
     out = []
     doctor.check_cache_variables(out)
-    statuses = {check.name: check.status for check in out}
-    assert statuses["HF_HOME"] == "WARN" and statuses["TORCH_HOME"] == "OK"
-
+    hf = next(check for check in out if check.name == "HF_HOME")
+    assert hf.status == "OK" and "ignored" in hf.detail
+    assert str(doctor.HF_HOME) in hf.detail
 
 def test_gpu_flag_without_a_gpu_fails_clearly(doctor, monkeypatch):
     monkeypatch.setattr(doctor, "visible_gpus", lambda: [])
@@ -130,7 +129,7 @@ def test_clip_is_found_through_project_ultralytics_settings(doctor, monkeypatch,
     root = tmp_path / "repo"
     monkeypatch.setattr(doctor, "ROOT", root)
     monkeypatch.delenv("YOLO_CONFIG_DIR", raising=False)
-    monkeypatch.delenv("TORCH_HOME", raising=False)
+    monkeypatch.setattr(doctor, "TORCH_HOME", root / "data/model_cache/rtmlib")
     out = []
     doctor.check_detector_weights(out)
     assert {c.name: c.status for c in out}["project Ultralytics settings"] == "FAIL"
@@ -162,7 +161,7 @@ def test_clip_is_found_through_project_ultralytics_settings(doctor, monkeypatch,
 def test_gpu_workloads_are_checked_individually(doctor, monkeypatch, tmp_path, probe, expected):
     for name in ("det.onnx", "pose.onnx"):
         _sized(tmp_path / "hub" / "checkpoints" / name, 10)
-    monkeypatch.setenv("TORCH_HOME", str(tmp_path))
+    monkeypatch.setattr(doctor, "TORCH_HOME", tmp_path)
     monkeypatch.setattr(doctor, "visible_gpus", lambda: ["GPU 0: A100"])
     monkeypatch.setattr(doctor, "SVT_PYTHON", Path(sys.executable))
     monkeypatch.setattr(doctor, "container_tool", lambda: None)
@@ -206,7 +205,7 @@ def test_container_gpu_probe_uses_nv(doctor, monkeypatch, tmp_path):
 
 def test_pose_fallback_names_the_missing_library(doctor, monkeypatch, tmp_path):
     _sized(tmp_path / "hub" / "checkpoints" / "pose.onnx", 10)
-    monkeypatch.setenv("TORCH_HOME", str(tmp_path))
+    monkeypatch.setattr(doctor, "TORCH_HOME", tmp_path)
     monkeypatch.setattr(doctor, "visible_gpus", lambda: ["GPU 0: A100"])
     monkeypatch.setattr(doctor, "SVT_PYTHON", Path(sys.executable))
     monkeypatch.setattr(doctor, "container_tool", lambda: None)

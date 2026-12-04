@@ -33,6 +33,7 @@ LIST=data/agqa/svt_videos.txt
 echo "shard $SHARD of $NUM_SHARDS on $(hostname)"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
 export PYTHONUNBUFFERED=1
+use_pip_cuda_libs "$SVT_PYTHON"   # lets ONNX Runtime run pose estimation on the GPU
 # This project's Ultralytics settings, so CLIP is read from data/model_cache/ (no download).
 "$SVT_PYTHON" hpc/cache_detector_weights.py --settings-only
 

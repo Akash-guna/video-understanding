@@ -111,7 +111,7 @@ def test_cache_variable_from_another_project_warns(doctor, monkeypatch, tmp_path
 def test_gpu_flag_without_a_gpu_fails_clearly(doctor, monkeypatch):
     monkeypatch.setattr(doctor, "visible_gpus", lambda: [])
     monkeypatch.setattr(doctor, "SVT_PYTHON", Path(sys.executable))
-    monkeypatch.setattr(doctor, "run", lambda cmd, timeout=600: (0, json.dumps({}), ""))
+    monkeypatch.setattr(doctor, "run", lambda cmd, timeout=600, env=None: (0, json.dumps({}), ""))
     out = []
     doctor.check_svt_env(out, quick=False, gpu=True)
     cuda = next(check for check in out if check.name == "CUDA for detectors")
@@ -148,3 +148,28 @@ def test_clip_is_found_through_project_ultralytics_settings(doctor, monkeypatch,
     statuses = {c.name: c.status for c in out}
     assert statuses["project Ultralytics settings"] == "OK"
     assert statuses["CLIP text encoder (YOLO-World)"] == "OK"
+
+
+@pytest.mark.parametrize("providers, status", [
+    (["CUDAExecutionProvider", "CPUExecutionProvider"], "OK"),
+    (["CPUExecutionProvider"], "FAIL"),
+])
+def test_gpu_check_opens_a_pose_model(doctor, monkeypatch, tmp_path, providers, status):
+    _sized(tmp_path / "hub" / "checkpoints" / "pose.onnx", 10)
+    monkeypatch.setenv("TORCH_HOME", str(tmp_path))
+    monkeypatch.setattr(doctor, "visible_gpus", lambda: ["GPU 0: A100"])
+    monkeypatch.setattr(doctor, "SVT_PYTHON", Path(sys.executable))
+    seen = {}
+
+    def fake_run(cmd, timeout=600, env=None):
+        if env and "DOCTOR_ONNX_MODEL" in env:
+            seen.update(env)
+            return 0, json.dumps({"cuda": "A100", "ort_session": providers}), ""
+        return 0, "", ""
+
+    monkeypatch.setattr(doctor, "run", fake_run)
+    out = []
+    doctor.check_svt_env(out, quick=False, gpu=True)
+    check = next(c for c in out if c.name == "ONNX Runtime CUDA (pose)")
+    assert check.status == status
+    assert seen["DOCTOR_ONNX_MODEL"].endswith("pose.onnx") and "LD_LIBRARY_PATH" in seen

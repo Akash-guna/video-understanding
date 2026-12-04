@@ -30,6 +30,21 @@ else
   export SINGULARITYENV_PYTHONUSERBASE="$CONTAINER_PYUSER"
 fi
 
+# ONNX Runtime's CUDA provider (pose estimation) loads CUDA and cuDNN by name from the
+# loader path. PyTorch's pip wheels ship those libraries under site-packages/nvidia/*/lib,
+# which is not on that path, so without this ONNX Runtime silently falls back to the CPU.
+# Usage: use_pip_cuda_libs <python>
+use_pip_cuda_libs() {
+  local dirs
+  dirs=$("$1" -c 'import glob, os, sysconfig
+print(":".join(sorted(glob.glob(os.path.join(sysconfig.get_paths()["purelib"], "nvidia", "*", "lib")))))' 2>/dev/null)
+  if [ -n "$dirs" ]; then
+    export LD_LIBRARY_PATH="$dirs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  else
+    echo "warning: no pip CUDA libraries found for $1; ONNX Runtime may run on CPU" >&2
+  fi
+}
+
 # ---- model presets -------------------------------------------------------
 # MODEL_KEY picks the weights and the vLLM flags. Add rows as you go.
 # All presets are sized for ONE A100 40 GB.

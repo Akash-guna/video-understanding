@@ -324,6 +324,15 @@ try:
     out["onnx_providers"] = onnxruntime.get_available_providers()
 except Exception:
     out["onnx_providers"] = []
+model = __import__("os").environ.get("DOCTOR_ONNX_MODEL")
+if model:  # what pose estimation does: open a model on CUDA and see where it ends up
+    try:
+        import onnxruntime
+        session = onnxruntime.InferenceSession(
+            model, providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
+        out["ort_session"] = session.get_providers()
+    except Exception as error:
+        out["ort_session"] = ["ERROR " + repr(error)[:200]]
 try:
     from importlib import metadata
     names = {(d.metadata["Name"] or "").lower() for d in metadata.distributions()}
@@ -332,6 +341,22 @@ except Exception:
     out["onnx_dists"] = []
 print(json.dumps(out))
 """
+
+
+def pip_cuda_lib_path() -> str:
+    """CUDA/cuDNN library folders shipped by pip wheels, plus the existing path."""
+    code, stdout, _ = run([str(SVT_PYTHON), "-c",
+                           "import glob, os, sysconfig; print(':'.join(sorted(glob.glob("
+                           "os.path.join(sysconfig.get_paths()['purelib'], 'nvidia', '*', "
+                           "'lib')))))"], timeout=60)
+    dirs = stdout.strip() if code == 0 else ""
+    current = os.environ.get("LD_LIBRARY_PATH", "")
+    return ":".join(part for part in (dirs, current) if part)
+
+
+def pose_weights_dir() -> Path:
+    base = Path(os.environ.get("TORCH_HOME", ROOT / "data" / "model_cache" / "rtmlib"))
+    return base / "hub" / "checkpoints"
 
 
 def check_svt_env(out: list, quick: bool, gpu: bool) -> None:
@@ -343,7 +368,11 @@ def check_svt_env(out: list, quick: bool, gpu: bool) -> None:
     if quick:
         out.append(Check(SKIP, "SVT packages", "--quick"))
         return
-    code, stdout, stderr = run([str(SVT_PYTHON), "-c", SVT_PROBE], timeout=300)
+    env = {"LD_LIBRARY_PATH": pip_cuda_lib_path()}  # as hpc/common.sh use_pip_cuda_libs
+    pose_models = sorted(pose_weights_dir().glob("*.onnx"))
+    if gpu and pose_models:
+        env["DOCTOR_ONNX_MODEL"] = str(pose_models[0])
+    code, stdout, stderr = run([str(SVT_PYTHON), "-c", SVT_PROBE], timeout=300, env=env)
     try:
         found = json.loads(stdout.strip().splitlines()[-1])
     except (IndexError, json.JSONDecodeError):
@@ -371,8 +400,7 @@ def check_svt_env(out: list, quick: bool, gpu: bool) -> None:
     else:
         out.append(Check(OK, "ONNX Runtime install", "onnxruntime-gpu only"))
 
-    cuda, providers = found.get("cuda", ""), found.get("onnx_providers", [])
-    has_ort_cuda = "CUDAExecutionProvider" in providers
+    cuda = found.get("cuda", "")
     if gpu and not visible_gpus():
         out.append(Check(FAIL, "CUDA for detectors", "--gpu given, but this node has no GPU",
                          "run on a GPU node: srun --account=csci_ga_2271-2026fa "
@@ -386,10 +414,19 @@ def check_svt_env(out: list, quick: bool, gpu: bool) -> None:
         return
     out.append(Check(OK if cuda else FAIL, "torch CUDA", cuda or "torch.cuda.is_available() "
                      "is False", "" if cuda else "reinstall torch with CUDA in the SVT env"))
-    out.append(Check(OK if has_ort_cuda else WARN, "ONNX Runtime CUDA",
-                     ", ".join(providers) or "no providers",
-                     "" if has_ort_cuda else "pose estimation will run on CPU (slower); "
-                     "check onnxruntime-gpu matches the node's CUDA version"))
+    session = found.get("ort_session")
+    if session is None:
+        out.append(Check(WARN, "ONNX Runtime CUDA (pose)", "not tested: no cached pose model",
+                         "cache the detector weights first, then rerun with --gpu"))
+    elif "CUDAExecutionProvider" in session:
+        out.append(Check(OK, "ONNX Runtime CUDA (pose)", "a pose model opened on the GPU"))
+    else:
+        out.append(Check(FAIL, "ONNX Runtime CUDA (pose)",
+                         f"a pose model fell back to {', '.join(session)}; pose estimation "
+                         "would run on the CPU (~4 frames/s)",
+                         "CUDA/cuDNN libraries not found: check that hpc/common.sh "
+                         "use_pip_cuda_libs finds site-packages/nvidia/*/lib, and that "
+                         "onnxruntime-gpu targets the same CUDA major version as torch"))
 
 
 def check_detector_weights(out: list) -> None:

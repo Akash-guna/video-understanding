@@ -101,6 +101,13 @@ def gb(n: float) -> str:
     return f"{n / 1e9:.1f} GB"
 
 
+def visible_gpus() -> list:
+    """GPUs this process can use. nvidia-smi may be installed on nodes without GPUs."""
+    code, stdout, _ = run(["nvidia-smi", "-L"], timeout=30)
+    return [line.strip() for line in stdout.splitlines() if line.startswith("GPU ")] \
+        if code == 0 else []
+
+
 def container_tool() -> str | None:
     return shutil.which("apptainer") or shutil.which("singularity")
 
@@ -135,6 +142,26 @@ def check_repo(out: list) -> None:
         Check(WARN, "logs/", "missing; Slurm cannot write job logs", "mkdir -p logs"))
 
 
+def check_cache_variables(out: list) -> None:
+    """Cache locations exported by the shell are inherited by every job (sbatch exports
+    the environment), so a value set for another project silently redirects this one."""
+    defaults = {
+        "HF_HOME": (SCRATCH_DIR / "hf", "LLM weights; vLLM runs offline, so they must be here"),
+        "TORCH_HOME": (ROOT / "data" / "model_cache" / "rtmlib", "pose-model weights"),
+        "XDG_CACHE_HOME": (Path.home() / ".cache", "CLIP text-encoder weights"),
+    }
+    for name, (default, used_for) in defaults.items():
+        value = os.environ.get(name)
+        if not value:
+            out.append(Check(OK, name, f"not set; using {default}"))
+        elif Path(value).expanduser().resolve() == default.resolve():
+            out.append(Check(OK, name, value))
+        else:
+            out.append(Check(WARN, name, f"set by your shell to {value} ({used_for})",
+                             f"jobs inherit it; if it belongs to another project, unset it "
+                             f"before submitting (unset {name}) or remove it from ~/.bashrc"))
+
+
 def check_tools(out: list) -> None:
     hints = {"sbatch": "run the doctor on the cluster (login or compute node)",
              "curl": "module load curl", "unzip": "module avail unzip, then module load it",
@@ -147,9 +174,9 @@ def check_tools(out: list) -> None:
     ct = container_tool()
     out.append(Check(OK if ct else FAIL, "apptainer/singularity", ct or "not on PATH",
                      "module load apptainer" if not ct else ""))
-    gpu = shutil.which("nvidia-smi")
-    out.append(Check(OK if gpu else SKIP, "GPU on this node",
-                     "nvidia-smi present" if gpu else "none (normal on a login or CPU node)"))
+    gpus = visible_gpus()
+    out.append(Check(OK if gpus else SKIP, "GPU on this node",
+                     "; ".join(gpus) if gpus else "none (normal on a login or CPU node)"))
     try:
         usage = shutil.disk_usage(AGQA if AGQA.exists() else ROOT)
         status = OK if usage.free > 50e9 else WARN
@@ -297,6 +324,12 @@ def check_svt_env(out: list, quick: bool, gpu: bool) -> None:
 
     cuda, providers = found.get("cuda", ""), found.get("onnx_providers", [])
     has_ort_cuda = "CUDAExecutionProvider" in providers
+    if gpu and not visible_gpus():
+        out.append(Check(FAIL, "CUDA for detectors", "--gpu given, but this node has no GPU",
+                         "run on a GPU node: srun --account=csci_ga_2271-2026fa "
+                         "--partition=c12m85-a100-1 --gres=gpu:a100:1 --time=00:15:00 "
+                         "--pty python3 hpc/doctor.py --gpu"))
+        return
     if not gpu:
         out.append(Check(SKIP, "CUDA for detectors",
                          "rerun with --gpu on a GPU node to test (torch CUDA build "
@@ -454,6 +487,7 @@ def main(argv: list | None = None) -> int:
     report = Report()
     check_repo(report.section("Repository"))
     check_tools(report.section("Cluster tools and disk"))
+    check_cache_variables(report.section("Cache locations from your shell"))
     check_container(report.section("vLLM container (planner / verifier)"), args.quick)
     check_llm_weights(report.section(f"LLM weights in {HF_HOME}"))
     check_svt_env(report.section("SVT generation environment"), args.quick, args.gpu)

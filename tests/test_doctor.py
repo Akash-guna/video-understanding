@@ -97,3 +97,22 @@ def test_llm_presets_come_from_common_sh(doctor):
     presets = doctor.llm_presets()
     assert presets["qwen35-4b"] == "Qwen/Qwen3.5-4B"
     assert set(doctor.DEFAULT_LLMS) <= set(presets)
+
+
+def test_cache_variable_from_another_project_warns(doctor, monkeypatch, tmp_path):
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "other-project" / "hf"))
+    monkeypatch.delenv("TORCH_HOME", raising=False)
+    out = []
+    doctor.check_cache_variables(out)
+    statuses = {check.name: check.status for check in out}
+    assert statuses["HF_HOME"] == "WARN" and statuses["TORCH_HOME"] == "OK"
+
+
+def test_gpu_flag_without_a_gpu_fails_clearly(doctor, monkeypatch):
+    monkeypatch.setattr(doctor, "visible_gpus", lambda: [])
+    monkeypatch.setattr(doctor, "SVT_PYTHON", Path(sys.executable))
+    monkeypatch.setattr(doctor, "run", lambda cmd, timeout=600: (0, json.dumps({}), ""))
+    out = []
+    doctor.check_svt_env(out, quick=False, gpu=True)
+    cuda = next(check for check in out if check.name == "CUDA for detectors")
+    assert cuda.status == "FAIL" and "no GPU" in cuda.detail

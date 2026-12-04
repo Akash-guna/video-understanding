@@ -22,7 +22,8 @@ from .svt import SVT
 class ToolBox:
     def __init__(self, svt: SVT | None, cost: CostLog, frames: FrameSource | None = None,
                  verifier=None, frames_per_clip: int = 4, crop_side: int = 448,
-                 enable_verify: bool = True, enable_crops: bool = True):
+                 enable_verify: bool = True, enable_crops: bool = True,
+                 max_images_sent: int | None = 15):
         self.svt = svt
         self.ex = Executor(svt) if svt is not None else None
         self.cost = cost
@@ -33,6 +34,8 @@ class ToolBox:
         self.enable_crops = enable_crops
         self.enable_video = enable_verify and verifier is not None and frames is not None
         self.enable_verify = self.enable_video and svt is not None
+        self.max_images_sent = max_images_sent
+        self.visual_images_sent = 0
         self.results: dict[str, Result] = {}
         self.queries: list[dict] = []        # every query_svt call: args, ok, result
         self.verifications: list[dict] = []
@@ -108,6 +111,11 @@ class ToolBox:
                         "min_match": {"type": "number", "minimum": 0, "maximum": 1}},
                         "required": ["source", "target"]}}})
         if self.enable_video:
+            tools.append({"type": "function", "function": {
+                "name": "get_video_info",
+                "description": "Return video duration, frame rate, frame count and size.",
+                "parameters": {"type": "object", "properties": {}}}})
+        if self.enable_video and self._remaining_images() != 0:
             frame_properties = {
                 "at": {"type": "array", "items": {"type": "number"},
                        "minItems": 1, "maxItems": 8},
@@ -123,10 +131,6 @@ class ToolBox:
                 frame_properties["crop"] = crop_schema
                 interval_properties["crop"] = crop_schema
             tools += [
-                {"type": "function", "function": {
-                    "name": "get_video_info",
-                    "description": "Return video duration, frame rate, frame count and size.",
-                    "parameters": {"type": "object", "properties": {}}}},
                 {"type": "function", "function": {
                     "name": "inspect_frames",
                     "description": ("Visually inspect exact timestamps, optionally cropped by "
@@ -144,7 +148,7 @@ class ToolBox:
                     "parameters": {"type": "object", "properties": interval_properties,
                         "required": ["range", "ask"]}}},
             ]
-        if self.enable_verify:
+        if self.enable_verify and self._remaining_images() != 0:
             tools.append({"type": "function", "function": {
                 "name": "verify",
                 "description": "Check a query result's candidate clips visually using "
@@ -158,6 +162,8 @@ class ToolBox:
 
     # ---------- dispatch ----------
     def call(self, name: str, arguments: str) -> dict:
+        if name in {"list_entities", "query_svt", "relate"}:
+            self.cost.svt_calls += 1
         try:
             args = json.loads(arguments) if arguments.strip() else {}
             if not isinstance(args, dict):
@@ -248,8 +254,13 @@ class ToolBox:
         clips = res.candidate_intervals()[:limit]
         if not clips:
             return {"more": False, "verdicts": []}
+        if self._remaining_images() == 0:
+            return self._budget_exhausted()
         verdicts = []
         for a, b in clips:
+            remaining = self._remaining_images()
+            if remaining == 0:
+                break
             if self.enable_crops:
                 crops = crop_clip(self.svt, self.frames, (a, b), res.entities,
                                   k=self.frames_per_clip, max_side=self.crop_side)
@@ -261,6 +272,8 @@ class ToolBox:
                     self.frames, [float(frame) / self.svt.fps for frame in picks]
                 )
                 crops = self._resize_samples(crops)
+            if remaining is not None:
+                crops = crops[:remaining]
             content = [{"type": "text",
                         "text": f"Frames at t = {', '.join(str(c.time_s) for c in crops)} s."}]
             content += [{"type": "image_url", "image_url": {"url": c.data_uri()}} for c in crops]
@@ -273,7 +286,11 @@ class ToolBox:
             verdicts.append({"at": [round(a / self.svt.fps, 2),
                                       round((b + 1) / self.svt.fps, 2)],
                              "answer": v["verdict"], "confidence": v.get("confidence")})
-        out = {"more": len(res.candidate_intervals()) > len(clips), "verdicts": verdicts}
+        out = {
+            "more": len(res.candidate_intervals()) > len(verdicts),
+            "verdicts": verdicts,
+            "image_budget": self._image_budget(),
+        }
         self.verifications.append({"result": result, "ask": ask, **out})
         return out
 
@@ -288,12 +305,21 @@ class ToolBox:
         if not at or len(at) > 8:
             return self._fail("bad_args", "inspect_frames", {"at": at},
                               "at must contain 1 to 8 timestamps")
+        remaining = self._remaining_images()
+        if remaining == 0:
+            return self._budget_exhausted()
+        requested = len(at)
+        if remaining is not None:
+            at = at[:remaining]
         try:
             crops = frames_at_times(self.frames, [float(t) for t in at])
             crops = self._apply_crop(crops, crop)
         except (TypeError, ValueError, IndexError) as e:
             return self._fail("execution", "inspect_frames", {"at": at}, str(e))
-        return self._inspect(crops, ask, "inspect_frames", crop_requested=crop is not None)
+        return self._inspect(
+            crops, ask, "inspect_frames", crop_requested=crop is not None,
+            truncated=requested > len(at),
+        )
 
     def inspect_interval(self, range: list[float], ask: str, n: int = 6,
                          crop: dict | None = None, **_) -> dict:  # noqa: A002
@@ -311,6 +337,12 @@ class ToolBox:
         if not 1 <= n <= 8:
             return self._fail("bad_args", "inspect_interval", {"n": n},
                               "n must be between 1 and 8")
+        remaining = self._remaining_images()
+        if remaining == 0:
+            return self._budget_exhausted()
+        requested = n
+        if remaining is not None:
+            n = min(n, remaining)
         last_time = (info.n_frames - 1) / info.fps
         timestamps = np.linspace(start_s, min(end_s, last_time), n).tolist()
         try:
@@ -321,7 +353,8 @@ class ToolBox:
                               "end_s": end_s}, str(e))
         return self._inspect(crops, ask, "inspect_interval",
                              interval_s=[round(start_s, 3), round(end_s, 3)],
-                             crop_requested=crop is not None)
+                             crop_requested=crop is not None,
+                             truncated=requested > n)
 
     def _apply_crop(self, samples: list[Crop], spec: dict | None) -> list[Crop]:
         if spec is None:
@@ -421,10 +454,33 @@ class ToolBox:
             cropped_images=sum(crop.cropped for crop in crops),
             image_pixels_sent=sum(crop.image.width * crop.image.height for crop in crops),
         )
+        self.visual_images_sent += len(crops)
+
+    def _remaining_images(self) -> int | None:
+        if self.max_images_sent is None:
+            return None
+        return max(0, self.max_images_sent - self.visual_images_sent)
+
+    def _image_budget(self) -> dict:
+        return {
+            "used": self.visual_images_sent,
+            "remaining": self._remaining_images(),
+            "limit": self.max_images_sent,
+            "exhausted": self._remaining_images() == 0,
+        }
+
+    def _budget_exhausted(self) -> dict:
+        return {
+            "error": (
+                "image budget exhausted; visual inspection is unavailable. "
+                "Continue reasoning or use SVT tools, then submit the best answer."
+            ),
+            "image_budget": self._image_budget(),
+        }
 
     def _inspect(self, crops: list[Crop], instruction: str, tool: str,
                  interval_s: list[float] | None = None,
-                 crop_requested: bool = False) -> dict:
+                 crop_requested: bool = False, truncated: bool = False) -> dict:
         assert self.verifier is not None
         prepared = self._resize_samples(crops)
         times = [c.time_s for c in prepared]
@@ -438,7 +494,10 @@ class ToolBox:
         self._add_visual_cost("inspector", reply, prepared)
         parsed = _parse_observation(reply.content or "")
         out = {"answer": parsed["observation"], "at": parsed["relevant_times_s"],
-               "confidence": parsed["confidence"]}
+               "confidence": parsed["confidence"],
+               "image_budget": self._image_budget()}
+        if truncated:
+            out["truncated_to_budget"] = True
         if crop_requested:
             info = self.frames.info()
             out["crops"] = []

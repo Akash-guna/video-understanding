@@ -278,6 +278,37 @@ def test_tool_specs_are_json_serializable(svt):
     json.dumps(specs)
 
 
+def test_svt_calls_are_counted(svt):
+    from svt_agent.llm import CostLog
+    from svt_agent.tools import ToolBox
+
+    cost = CostLog()
+    box = ToolBox(svt, cost, enable_verify=False)
+    box.call("list_entities", "{}")
+    box.call("query_svt", json.dumps({
+        "query": "count",
+        "condition": {"op": "present", "entity": "person_1"},
+    }))
+    assert cost.summary()["svt_calls"] == 2
+
+
+def test_svt_tools_remain_after_image_budget_is_exhausted(svt):
+    from svt_agent.llm import CostLog
+    from svt_agent.tools import ToolBox
+
+    box = ToolBox(
+        svt, CostLog(), frames=SyntheticFrames(svt), verifier=object(),
+        max_images_sent=0,
+    )
+    names = [tool["function"]["name"] for tool in box.specs()]
+    assert "list_entities" in names
+    assert "query_svt" in names
+    assert "get_video_info" in names
+    assert "inspect_frames" not in names
+    assert "inspect_interval" not in names
+    assert "verify" not in names
+
+
 def test_system_prompt_can_be_overridden(svt):
     seen = []
 

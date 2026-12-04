@@ -443,6 +443,13 @@ Add `--no-crops` to run a full-frame ablation. This removes crop controls from
 the visual tool schemas and also makes SVT verification send full frames. Use a
 separate output directory because crop policy is part of the run manifest.
 
+Visual inspection has a hard per-mode budget of 15 images by default. Override
+it with `--max-images-sent N`. Every visual result reports the used and remaining
+budget; when it reaches zero, visual tools are removed while SVT query tools stay
+available. Evaluation outputs also report `svt_calls`, counting `list_entities`,
+`query_svt`, and `relate` calls. The image budget is part of the run manifest, so
+use a new output directory when changing it.
+
 To also publish separate `svt_results` and `video_only_results` tables to
 Weights & Biases, create an ignored `.env` file in the repository root:
 

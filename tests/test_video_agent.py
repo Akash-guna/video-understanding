@@ -82,6 +82,41 @@ def test_video_only_tools_do_not_expose_svt_operations():
     ]
 
 
+def test_hard_image_budget_truncates_requests_and_removes_visual_tools():
+    cost = CostLog()
+    observation = json.dumps({
+        "observation": "Evidence.", "relevant_times_s": [], "confidence": 0.5,
+    })
+    vision = ScriptedChat([Reply(observation), Reply(observation)])
+    box = ToolBox(
+        None, cost, frames=FakeVideo(), verifier=vision, max_images_sent=3
+    )
+
+    first = box.call("inspect_frames", json.dumps({
+        "at": [0, 1], "ask": "First look",
+    }))
+    assert first["image_budget"] == {
+        "used": 2, "remaining": 1, "limit": 3, "exhausted": False,
+    }
+
+    second = box.call("inspect_interval", json.dumps({
+        "range": [0, 5], "n": 4, "ask": "Second look",
+    }))
+    assert second["truncated_to_budget"] is True
+    assert second["image_budget"] == {
+        "used": 3, "remaining": 0, "limit": 3, "exhausted": True,
+    }
+    assert cost.summary()["inspector"]["images"] == 3
+    assert [tool["function"]["name"] for tool in box.specs()] == ["get_video_info"]
+
+    exhausted = box.call("inspect_frames", json.dumps({
+        "at": [2], "ask": "One more",
+    }))
+    assert exhausted["image_budget"]["exhausted"] is True
+    assert "Continue reasoning" in exhausted["error"]
+    assert cost.summary()["inspector"]["images"] == 3
+
+
 def test_no_crops_removes_schema_and_rejects_crop_arguments():
     vision = ScriptedChat([Reply(json.dumps({
         "observation": "A full frame.", "relevant_times_s": [1.0], "confidence": 1.0,

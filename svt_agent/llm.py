@@ -64,6 +64,7 @@ class CostLog:
     def __init__(self):
         self.calls: list[CallRecord] = []
         self.tool_errors: list[dict] = []
+        self.svt_calls = 0
 
     def add(self, role: str, model: str, reply: Reply, n_images: int = 0,
             full_frame_images: int = 0, cropped_images: int = 0,
@@ -73,7 +74,11 @@ class CostLog:
                                      full_frame_images, cropped_images, image_pixels_sent))
 
     def summary(self) -> dict:
-        out: dict = {"llm_calls": len(self.calls), "tool_errors": len(self.tool_errors)}
+        out: dict = {
+            "llm_calls": len(self.calls),
+            "tool_errors": len(self.tool_errors),
+            "svt_calls": self.svt_calls,
+        }
         for role in sorted({c.role for c in self.calls}):
             cs = [c for c in self.calls if c.role == role]
             out[role] = {

@@ -38,11 +38,12 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
               keep_reasoning: bool = True, frames_per_clip: int = 4,
               crop_side: int = 448, system_prompt: str | None = None,
               answer_choices: list[str] | None = None,
-              allow_crops: bool = True) -> AgentResult:
+              allow_crops: bool = True,
+              max_images_sent: int | None = 15) -> AgentResult:
     cost = CostLog()
     tb = ToolBox(svt, cost, frames=frames, verifier=verifier, enable_verify=verify,
                  frames_per_clip=frames_per_clip, crop_side=crop_side,
-                 enable_crops=allow_crops)
+                 enable_crops=allow_crops, max_images_sent=max_images_sent)
     if svt is None and not tb.enable_video:
         raise ValueError("agent needs an SVT or enabled video inspection tools")
     system = system_prompt or planner_system(
@@ -60,17 +61,24 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
             "\n\nCropping is disabled for this run. All visual tools use full frames; "
             "never request a crop."
         )
+    if tb.enable_video and max_images_sent is not None:
+        system += (
+            f"\n\nA hard runtime budget allows at most {max_images_sent} images. "
+            "Every visual result reports used and remaining images. When exhausted, "
+            "visual tools disappear, but you may continue reasoning and calling SVT "
+            "tools before submitting the best supported answer."
+        )
     msgs: list[dict] = [
         {"role": "system", "content": system},
         {"role": "user", "content": question},
     ]
-    tools = tb.specs()
-    if answer_choices:
-        tools.append(_submit_answer_spec(answer_choices))
-    tool_names = [t["function"]["name"] for t in tools]
     answer, raw_answer, stop = None, None, "max_steps"
     step = 0
     for step in range(1, max_steps + 1):
+        tools = tb.specs()
+        if answer_choices:
+            tools.append(_submit_answer_spec(answer_choices))
+        tool_names = [t["function"]["name"] for t in tools]
         reply = planner.chat(msgs, tools)
         cost.add("planner", getattr(planner, "model", "?"), reply)
         msgs.append(reply.as_message(keep_reasoning))

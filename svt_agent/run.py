@@ -75,8 +75,15 @@ def main(argv=None):
     ap.add_argument("--no-crops", action="store_true",
                     help="remove crop controls and send only full frames to vision")
     ap.add_argument("--max-steps", type=int, default=8)
+    ap.add_argument(
+        "--max-images-sent", type=int, default=15,
+        help="hard image budget; SVT tools remain available after it is exhausted",
+    )
     ap.add_argument("--trace", default=None, help="write the full trace JSON here")
     a = ap.parse_args(argv)
+
+    if a.max_images_sent < 0:
+        ap.error("--max-images-sent must be nonnegative")
 
     if not a.svt and not a.video:
         ap.error("provide at least one of --video or --svt")
@@ -108,7 +115,8 @@ def main(argv=None):
     res = run_agent(a.question, svt, planner, verifier=verifier, frames=frames,
                     prompt_variant=a.prompt, verify=not a.no_verify, max_steps=a.max_steps,
                     frames_per_clip=a.frames_per_clip, crop_side=a.crop_side,
-                    system_prompt=system_prompt, allow_crops=not a.no_crops)
+                    system_prompt=system_prompt, allow_crops=not a.no_crops,
+                    max_images_sent=a.max_images_sent)
     print("ANSWER:", res.answer)
     print("STOP:", res.stop_reason, "| steps:", res.steps)
     for q in res.queries:

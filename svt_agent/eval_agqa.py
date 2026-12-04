@@ -35,7 +35,7 @@ from .svt import SVT
 WANDB_TABLE_COLUMNS = [
     "question_id", "video_id", "question", "gold_answer", "raw_answer",
     "predicted_answer", "correct", "legacy_relaxed_match", "stop", "steps", "llm_calls",
-    "tool_errors", "prompt_tokens", "completion_tokens", "total_tokens",
+    "tool_errors", "svt_calls", "prompt_tokens", "completion_tokens", "total_tokens",
     "images_sent", "full_frame_images", "cropped_images", "image_pixels_sent",
     "llm_latency_s", "wall_s", "error",
 ]
@@ -278,6 +278,7 @@ def compact_metrics(result: AgentResult, gold: Any, wall_s: float) -> dict[str, 
         "steps": result.steps,
         "llm_calls": summary.get("llm_calls", 0),
         "tool_errors": summary.get("tool_errors", 0),
+        "svt_calls": summary.get("svt_calls", 0),
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "total_tokens": prompt_tokens + completion_tokens,
@@ -310,6 +311,7 @@ def failed_metrics(error: Exception, wall_s: float) -> dict[str, Any]:
         "image_pixels_sent": 0,
         "llm_calls": 0,
         "tool_errors": 0,
+        "svt_calls": 0,
         "llm_latency_s": 0,
         "wall_s": round(wall_s, 3),
     }
@@ -344,6 +346,7 @@ def run_mode(
     crop_side: int,
     answer_choices: list[str],
     allow_crops: bool,
+    max_images_sent: int | None,
 ) -> tuple[dict[str, Any], AgentResult | None]:
     started = time.monotonic()
     try:
@@ -362,6 +365,7 @@ def run_mode(
             system_prompt=system_prompt,
             answer_choices=answer_choices,
             allow_crops=allow_crops,
+            max_images_sent=max_images_sent,
         )
         return compact_metrics(result, gold, time.monotonic() - started), result
     except Exception as error:  # one failed sample must not stop a long benchmark
@@ -405,7 +409,7 @@ def flatten_csv(record: dict[str, Any]) -> dict[str, Any]:
         for key in (
             "raw_answer", "predicted_answer", "correct", "exact_match",
             "legacy_relaxed_match", "stop", "steps", "llm_calls",
-            "tool_errors", "prompt_tokens", "completion_tokens", "total_tokens",
+            "tool_errors", "svt_calls", "prompt_tokens", "completion_tokens", "total_tokens",
             "images_sent", "full_frame_images", "cropped_images", "image_pixels_sent",
             "llm_latency_s", "wall_s", "error",
         ):
@@ -585,7 +589,7 @@ def summarize(records: list[dict[str, Any]], config: dict[str, Any], wall_s: flo
             for key in (
                 "total_tokens", "prompt_tokens",
                 "completion_tokens", "images_sent", "full_frame_images", "cropped_images",
-                "image_pixels_sent", "llm_calls", "tool_errors", "wall_s",
+                "image_pixels_sent", "llm_calls", "tool_errors", "svt_calls", "wall_s",
             )}
         },
         "video_only": {
@@ -597,7 +601,7 @@ def summarize(records: list[dict[str, Any]], config: dict[str, Any], wall_s: flo
             for key in (
                 "total_tokens", "prompt_tokens",
                 "completion_tokens", "images_sent", "full_frame_images", "cropped_images",
-                "image_pixels_sent", "llm_calls", "tool_errors", "wall_s",
+                "image_pixels_sent", "llm_calls", "tool_errors", "svt_calls", "wall_s",
             )}
         },
         "accuracy_gain_by_svt": delta_mean("correctness_gain_by_svt"),
@@ -635,6 +639,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--svt-system-prompt")
     parser.add_argument("--video-system-prompt")
     parser.add_argument("--max-steps", type=int, default=10)
+    parser.add_argument(
+        "--max-images-sent", type=int, default=15,
+        help="hard per-mode image budget; visual tools disappear when exhausted",
+    )
     parser.add_argument("--frames-per-clip", type=int, default=4)
     parser.add_argument("--crop-side", type=int, default=448)
     parser.add_argument("--no-crops", action="store_true",
@@ -653,6 +661,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--max-videos must be at least 1")
     if args.questions_per_video < 1:
         parser.error("--questions-per-video must be at least 1")
+    if args.max_images_sent < 0:
+        parser.error("--max-images-sent must be nonnegative")
     return args
 
 
@@ -679,6 +689,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         "svt_system_prompt": args.svt_system_prompt,
         "video_system_prompt": args.video_system_prompt,
         "max_steps": args.max_steps,
+        "max_images_sent": args.max_images_sent,
         "frames_per_clip": args.frames_per_clip,
         "crop_side": args.crop_side,
         "allow_crops": not args.no_crops,
@@ -774,6 +785,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                 crop_side=args.crop_side,
                 answer_choices=answer_choices,
                 allow_crops=not args.no_crops,
+                max_images_sent=args.max_images_sent,
             )
             svt_metrics, svt_result = run_mode(
                 "svt", system_prompt=svt_prompt, **common
@@ -801,6 +813,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                     f"  SVT:   {svt_metrics.get('predicted_answer')} | "
                     f"tokens={svt_metrics['total_tokens']} "
                     f"match={match_label(svt_metrics)} "
+                    f"svt_calls={svt_metrics['svt_calls']} "
                     f"images={svt_metrics['images_sent']} "
                     f"image_full={svt_metrics['full_frame_images']} "
                     f"image_cropped={svt_metrics['cropped_images']} "
@@ -810,6 +823,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                     f"  VIDEO: {video_metrics.get('predicted_answer')} | "
                     f"tokens={video_metrics['total_tokens']} "
                     f"match={match_label(video_metrics)} "
+                    f"svt_calls={video_metrics['svt_calls']} "
                     f"images={video_metrics['images_sent']} "
                     f"image_full={video_metrics['full_frame_images']} "
                     f"image_cropped={video_metrics['cropped_images']} "

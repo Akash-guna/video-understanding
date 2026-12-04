@@ -528,11 +528,15 @@ def check_gpu_execution(out: list, gpu: bool) -> None:
             for name, provider in onnx_results.items():
                 on_gpu = provider == "CUDAExecutionProvider"
                 why = f" (could not load {', '.join(missing)})" if missing else ""
+                fix = ("pip install 'nvidia-curand>=10.4,<11' into the SVT env (for CUDA 13 "
+                       "torch; nvidia-curand-cu12 for CUDA 12)"
+                       if any(lib.startswith("libcurand") for lib in missing) else
+                       "ONNX Runtime cannot load CUDA/cuDNN: hpc/common.sh use_pip_cuda_libs "
+                       "must find site-packages/nvidia/*/lib, and onnxruntime-gpu must target "
+                       "torch's CUDA major version")
                 out.append(Check(OK if on_gpu else FAIL, f"pose model {name} on GPU",
                                  provider if on_gpu else f"fell back to {provider}{why}",
-                                 "ONNX Runtime cannot load CUDA/cuDNN: hpc/common.sh "
-                                 "use_pip_cuda_libs must find site-packages/nvidia/*/lib, and "
-                                 "onnxruntime-gpu must target torch's CUDA major version"))
+                                 fix))
 
     # vLLM container: started with --nv, as start_vllm does
     ct = container_tool()

@@ -35,6 +35,14 @@ if "$PY" -m pip show onnxruntime >/dev/null 2>&1; then
   "$PY" -m pip uninstall -y onnxruntime onnxruntime-gpu
   "$PY" -m pip install "onnxruntime-gpu>=1.17,<2"
 fi
+# ONNX Runtime's CUDA plugin also needs cuRAND, which PyTorch's wheels do not ship (PyTorch
+# itself does not use it). Without it, pose estimation silently falls back to the CPU.
+cuda_major=$("$PY" -c 'import torch; print((torch.version.cuda or "").split(".")[0])')
+case "$cuda_major" in
+  13) "$PY" -m pip install "nvidia-curand>=10.4,<11" ;;
+  12) "$PY" -m pip install "nvidia-curand-cu12" ;;
+  *)  echo "warning: unexpected torch CUDA version '$cuda_major'; install cuRAND yourself" >&2 ;;
+esac
 # gdown fetches the Action Genome annotations from their public Google Drive folder.
 "$PY" -m pip install "gdown>=5"
 

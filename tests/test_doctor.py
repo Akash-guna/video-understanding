@@ -224,3 +224,4 @@ def test_pose_fallback_names_the_missing_library(doctor, monkeypatch, tmp_path):
     doctor.check_gpu_execution(out, gpu=True)
     pose = next(c for c in out if c.name == "pose model pose.onnx on GPU")
     assert pose.status == "FAIL" and "libcurand.so.10" in pose.detail
+    assert "nvidia-curand" in pose.fix

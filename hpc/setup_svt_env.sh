@@ -28,8 +28,13 @@ PY="$ENV_DIR/bin/python"
 "$PY" -m pip install torch torchvision
 "$PY" -m pip install -r experiments/svt_generation/requirements.txt
 # Swap the CPU ONNX Runtime for the CUDA build so pose estimation also uses the GPU.
-"$PY" -m pip uninstall -y onnxruntime
-"$PY" -m pip install "onnxruntime-gpu>=1.17,<2"
+# Both packages install the same onnxruntime module, so removing the CPU one deletes files
+# the GPU one needs: uninstall both and reinstall the GPU build. This also repairs the
+# environment on reruns, where the requirements above bring the CPU build back.
+if "$PY" -m pip show onnxruntime >/dev/null 2>&1; then
+  "$PY" -m pip uninstall -y onnxruntime onnxruntime-gpu
+  "$PY" -m pip install "onnxruntime-gpu>=1.17,<2"
+fi
 # gdown fetches the Action Genome annotations from their public Google Drive folder.
 "$PY" -m pip install "gdown>=5"
 

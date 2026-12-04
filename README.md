@@ -459,7 +459,9 @@ Then add these arguments to the evaluation command:
   --wandb-run-name agqa-seed42-n25
 ```
 
-The run also logs summary metrics and uploads the local evaluation directory,
-including its manifest and traces, as a W&B artifact. Omit `--wandb-project`
-to keep the evaluation entirely local. A stable W&B run ID is stored inside the
-result directory, so rerunning a resumable evaluation updates the same W&B run.
+After each video's selected questions finish, the run updates both W&B tables
+with all results completed so far and refreshes the partial summary metrics. At
+the end, it uploads the local evaluation directory, including its manifest and
+traces, as a W&B artifact. Omit `--wandb-project` to keep the evaluation entirely
+local. A stable W&B run ID is stored inside the result directory, so rerunning a
+resumable evaluation updates the same W&B run.

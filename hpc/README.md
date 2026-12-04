@@ -236,6 +236,12 @@ for what in questions action_genome videos; do bash hpc/agqa_download.sbatch $wh
 SKIP_DOWNLOAD=1 bash hpc/prepare_agqa.sh
 ```
 
+**Checking the setup.** `python3 hpc/doctor.py` checks everything above: the repository
+and `data/` location, cluster tools, the vLLM container and its packages, LLM weights, the
+SVT environment, cached detector weights, every download (exact file sizes), SVT progress
+and queued jobs. It prints a fix for each problem. Add `--gpu` on a GPU node to also test
+CUDA for the detectors, or `--quick` to skip the slower package imports.
+
 **Resuming.** Every step can be rerun: each download connection resumes its own byte
 range, the reassembled zip is CRC-checked before unpacking, and finished inputs and SVTs
 are skipped. Rerunning the script after a failure or timeout only does the remaining work.

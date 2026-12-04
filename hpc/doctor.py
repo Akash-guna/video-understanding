@@ -1,0 +1,469 @@
+#!/usr/bin/env python3
+"""Check that the HPC setup for the SVT experiments is complete and consistent.
+
+Run from the repository root with any Python 3.7+ (standard library only):
+
+  python3 hpc/doctor.py            # everything; a login node is fine
+  python3 hpc/doctor.py --gpu      # on a GPU node: also require CUDA for detectors
+  python3 hpc/doctor.py --quick    # files only; skip the slower environment imports
+
+Each line is OK, WARN (works, but worth a look), FAIL (something a job needs is missing or
+broken) or SKIP, followed by how to fix it. Exits 1 when anything FAILs.
+Paths follow hpc/common.sh and can be overridden the same way: SCRATCH_DIR, HF_HOME, SIF,
+SVT_PYTHON.
+"""
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+USER = os.environ.get("USER") or getpass.getuser()
+SCRATCH_DIR = Path(os.environ.get("SCRATCH_DIR", f"/scratch/{USER}"))
+HF_HOME = Path(os.environ.get("HF_HOME", SCRATCH_DIR / "hf"))
+SIF = Path(os.environ.get("SIF", SCRATCH_DIR / "containers" / "vllm-openai.sif"))
+SVT_PYTHON = Path(os.environ.get(
+    "SVT_PYTHON", SCRATCH_DIR / "conda-envs" / "svt-generation" / "bin" / "python"))
+AGQA = ROOT / "data" / "agqa"
+
+# Exact sizes of the released files, from the archives' own indexes.
+QUESTION_FILES = {"train_balanced.txt": 1527743145, "test_balanced.txt": 789587666}
+ACTION_GENOME_FILES = {
+    "frame_list.txt": 6064422, "object_bbox_and_relationship.pkl": 135848907,
+    "object_classes.txt": 278, "person_bbox.pkl": 156185639, "relationship_classes.txt": 252,
+}
+CHARADES_VIDEOS = 9848
+DEFAULT_LLMS = ("qwen35-4b", "qwen35-9b")  # what hpc/setup.sh downloads
+SVT_SCHEMA = "svt.frame_detections.v1"
+
+OK, WARN, FAIL, SKIP = "OK", "WARN", "FAIL", "SKIP"
+
+
+@dataclass
+class Check:
+    status: str
+    name: str
+    detail: str = ""
+    fix: str = ""
+
+
+@dataclass
+class Report:
+    sections: list = field(default_factory=list)
+
+    def section(self, title: str) -> list:
+        checks: list = []
+        self.sections.append((title, checks))
+        return checks
+
+    @property
+    def failed(self) -> bool:
+        return any(c.status == FAIL for _, checks in self.sections for c in checks)
+
+    def render(self, color: bool) -> str:
+        paint = {OK: "32", WARN: "33", FAIL: "31", SKIP: "90"}
+        lines = []
+        for title, checks in self.sections:
+            lines.append(f"\n== {title}")
+            for c in checks:
+                tag = f"{c.status:<4}"
+                if color:
+                    tag = f"\033[{paint[c.status]}m{tag}\033[0m"
+                lines.append(f"  {tag} {c.name}" + (f": {c.detail}" if c.detail else ""))
+                if c.fix and c.status in (WARN, FAIL):
+                    lines.append(f"       -> {c.fix}")
+        counts = {s: sum(c.status == s for _, cs in self.sections for c in cs)
+                  for s in (OK, WARN, FAIL, SKIP)}
+        lines.append("\n" + ", ".join(f"{n} {s}" for s, n in counts.items()))
+        return "\n".join(lines)
+
+
+def run(cmd: list, timeout: int = 600) -> tuple:
+    """(returncode, stdout, stderr); returncode 127 if the program is missing."""
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return proc.returncode, proc.stdout, proc.stderr
+    except FileNotFoundError:
+        return 127, "", f"{cmd[0]} not found"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"timed out after {timeout} s"
+
+
+def gb(n: float) -> str:
+    return f"{n / 1e9:.1f} GB"
+
+
+def container_tool() -> str | None:
+    return shutil.which("apptainer") or shutil.which("singularity")
+
+
+# ---------------------------------------------------------------- repository and cluster
+def check_repo(out: list) -> None:
+    if not (ROOT / "hpc" / "common.sh").exists() or not (ROOT / "svt_agent").is_dir():
+        out.append(Check(FAIL, "repository", f"{ROOT} does not look like the repo root"))
+        return
+    out.append(Check(OK, "repository", str(ROOT)))
+    data = ROOT / "data"
+    real = data.resolve() if data.exists() else ROOT.resolve() / "data"
+    if str(real).startswith("/scratch/"):
+        out.append(Check(OK, "data/ on scratch", str(real)))
+    else:
+        out.append(Check(WARN, "data/ on scratch", f"{real} is outside /scratch",
+                         "the AGQA data is ~35 GB; use the /scratch clone (the job scripts "
+                         "refuse otherwise unless ALLOW_NON_SCRATCH=1)"))
+    code, branch, _ = run(["git", "-C", str(ROOT), "rev-parse", "--abbrev-ref", "HEAD"])
+    if code == 0:
+        code, status, _ = run(["git", "-C", str(ROOT), "status", "-sb", "--porcelain"])
+        head = status.splitlines()[0] if status else ""
+        behind = re.search(r"behind (\d+)", head)
+        dirty = [line for line in status.splitlines()[1:] if not line.startswith("??")]
+        detail = f"branch {branch.strip()}" + (f", {len(dirty)} modified files" if dirty else "")
+        if behind:
+            out.append(Check(WARN, "git", f"{detail}, behind remote by {behind.group(1)}",
+                             "git pull"))
+        else:
+            out.append(Check(OK, "git", detail + " (run git fetch to compare with GitHub)"))
+    (ROOT / "logs").exists() or out.append(
+        Check(WARN, "logs/", "missing; Slurm cannot write job logs", "mkdir -p logs"))
+
+
+def check_tools(out: list) -> None:
+    hints = {"sbatch": "run the doctor on the cluster (login or compute node)",
+             "curl": "module load curl", "unzip": "module avail unzip, then module load it",
+             "git": "module load git"}
+    for tool, why in (("sbatch", "submitting jobs"), ("curl", "downloads"),
+                      ("unzip", "unpacking downloads"), ("git", "updates")):
+        path = shutil.which(tool)
+        out.append(Check(OK if path else FAIL, tool, path or f"not on PATH (needed for {why})",
+                         hints[tool] if not path else ""))
+    ct = container_tool()
+    out.append(Check(OK if ct else FAIL, "apptainer/singularity", ct or "not on PATH",
+                     "module load apptainer" if not ct else ""))
+    gpu = shutil.which("nvidia-smi")
+    out.append(Check(OK if gpu else SKIP, "GPU on this node",
+                     "nvidia-smi present" if gpu else "none (normal on a login or CPU node)"))
+    try:
+        usage = shutil.disk_usage(AGQA if AGQA.exists() else ROOT)
+        status = OK if usage.free > 50e9 else WARN
+        out.append(Check(status, "free space for data", gb(usage.free),
+                         "a fresh AGQA run needs about 40 GB" if status == WARN else ""))
+    except OSError as error:
+        out.append(Check(WARN, "free space for data", str(error)))
+
+
+# ------------------------------------------------------------- vLLM container and weights
+CONTAINER_PROBE = r"""
+import importlib, json
+out = {}
+for name in ("vllm", "openai", "pydantic", "numpy", "PIL", "av", "wandb"):
+    try:
+        module = importlib.import_module(name)
+        out[name] = getattr(module, "__version__", "ok")
+    except Exception as error:
+        out[name] = "ERROR " + repr(error)[:200]
+print(json.dumps(out))
+"""
+
+
+def check_container(out: list, quick: bool) -> None:
+    if not SIF.exists():
+        out.append(Check(FAIL, "vLLM container", f"{SIF} missing", "bash hpc/setup.sh"))
+        return
+    out.append(Check(OK, "vLLM container", f"{SIF} ({gb(SIF.stat().st_size)})"))
+    ct = container_tool()
+    if quick or not ct:
+        out.append(Check(SKIP, "container packages",
+                         "--quick" if quick else "no apptainer/singularity"))
+        return
+    code, stdout, stderr = run([ct, "exec", str(SIF), "python3", "-c", CONTAINER_PROBE])
+    try:
+        found = json.loads(stdout.strip().splitlines()[-1])
+    except (IndexError, json.JSONDecodeError):
+        out.append(Check(FAIL, "container packages", (stderr or stdout).strip()[-300:],
+                         "bash hpc/setup.sh"))
+        return
+    optional = {"wandb": "only for --wandb-project"}
+    for name, version in found.items():
+        if version.startswith("ERROR"):
+            status = WARN if name in optional else FAIL
+            out.append(Check(status, f"container: {name}", version,
+                             optional.get(name, "bash hpc/setup.sh")))
+        else:
+            out.append(Check(OK, f"container: {name}", version))
+
+
+def llm_presets() -> dict:
+    """MODEL_KEY -> HF repo, read from hpc/common.sh so the two never disagree."""
+    text = (ROOT / "hpc" / "common.sh").read_text()
+    presets = {}
+    for key, body in re.findall(r"^\s*([\w.-]+)\)\s*(.*?);;", text, re.M | re.S):
+        repo = re.search(r'HF_REPO="(?:\$\{[^:]+:-)?([^"}]+)\}?"', body)
+        if repo:
+            presets[key] = repo.group(1)
+    return presets
+
+
+def check_llm_weights(out: list) -> None:
+    hub = HF_HOME / "hub"
+    for key, repo in llm_presets().items():
+        snapshots = hub / f"models--{repo.replace('/', '--')}" / "snapshots"
+        shards = list(snapshots.glob("*/*.safetensors")) if snapshots.exists() else []
+        if shards:
+            size = sum(p.stat().st_size for p in shards)
+            out.append(Check(OK, f"weights {key}", f"{repo}, {len(shards)} shards, {gb(size)}"))
+        elif key in DEFAULT_LLMS:
+            out.append(Check(FAIL, f"weights {key}", f"{repo} not in {hub}",
+                             "bash hpc/setup.sh (GPU jobs run with HF_HUB_OFFLINE=1)"))
+        else:
+            out.append(Check(SKIP, f"weights {key}", "not downloaded (optional preset)"))
+
+
+# ------------------------------------------------------------- SVT detector environment
+SVT_PROBE = r"""
+import importlib, json
+out = {}
+for name in ("torch", "torchvision", "ultralytics", "clip", "rtmlib", "onnxruntime", "cv2",
+             "tqdm", "gdown"):
+    try:
+        module = importlib.import_module(name)
+        out[name] = getattr(module, "__version__", "ok")
+    except Exception as error:
+        out[name] = "ERROR " + repr(error)[:200]
+try:
+    import torch
+    out["cuda"] = torch.cuda.get_device_name(0) if torch.cuda.is_available() else ""
+    out["torch_cuda_build"] = torch.version.cuda or ""
+except Exception:
+    out["cuda"] = ""
+try:
+    import onnxruntime
+    out["onnx_providers"] = onnxruntime.get_available_providers()
+except Exception:
+    out["onnx_providers"] = []
+try:
+    from importlib import metadata
+    names = {(d.metadata["Name"] or "").lower() for d in metadata.distributions()}
+    out["onnx_dists"] = [d for d in ("onnxruntime", "onnxruntime-gpu") if d in names]
+except Exception:
+    out["onnx_dists"] = []
+print(json.dumps(out))
+"""
+
+
+def check_svt_env(out: list, quick: bool, gpu: bool) -> None:
+    if not SVT_PYTHON.exists():
+        out.append(Check(FAIL, "SVT environment", f"{SVT_PYTHON} missing",
+                         "bash hpc/setup_svt_env.sh (on a login node)"))
+        return
+    out.append(Check(OK, "SVT environment", str(SVT_PYTHON)))
+    if quick:
+        out.append(Check(SKIP, "SVT packages", "--quick"))
+        return
+    code, stdout, stderr = run([str(SVT_PYTHON), "-c", SVT_PROBE], timeout=300)
+    try:
+        found = json.loads(stdout.strip().splitlines()[-1])
+    except (IndexError, json.JSONDecodeError):
+        out.append(Check(FAIL, "SVT packages", (stderr or stdout).strip()[-300:],
+                         "bash hpc/setup_svt_env.sh"))
+        return
+    for name in ("torch", "torchvision", "ultralytics", "clip", "rtmlib", "onnxruntime",
+                 "cv2", "tqdm", "gdown"):
+        version = found.get(name, "ERROR missing")
+        if version.startswith("ERROR"):
+            fix = ("pip install 'gdown>=5' into the SVT env (Action Genome download only)"
+                   if name == "gdown" else "bash hpc/setup_svt_env.sh")
+            out.append(Check(WARN if name == "gdown" else FAIL, f"svt: {name}", version, fix))
+        else:
+            out.append(Check(OK, f"svt: {name}", version))
+
+    dists = found.get("onnx_dists", [])
+    if "onnxruntime" in dists and "onnxruntime-gpu" in dists:
+        out.append(Check(FAIL, "ONNX Runtime install",
+                         "both onnxruntime and onnxruntime-gpu are installed; they overwrite "
+                         "each other's files", "bash hpc/setup_svt_env.sh (it repairs this)"))
+    elif "onnxruntime-gpu" not in dists:
+        out.append(Check(WARN, "ONNX Runtime install", f"GPU build missing ({dists or 'none'})",
+                         "bash hpc/setup_svt_env.sh; otherwise pose estimation runs on CPU"))
+    else:
+        out.append(Check(OK, "ONNX Runtime install", "onnxruntime-gpu only"))
+
+    cuda, providers = found.get("cuda", ""), found.get("onnx_providers", [])
+    has_ort_cuda = "CUDAExecutionProvider" in providers
+    if not gpu:
+        out.append(Check(SKIP, "CUDA for detectors",
+                         "rerun with --gpu on a GPU node to test (torch CUDA build "
+                         f"{found.get('torch_cuda_build') or 'none'})"))
+        return
+    out.append(Check(OK if cuda else FAIL, "torch CUDA", cuda or "torch.cuda.is_available() "
+                     "is False", "" if cuda else "reinstall torch with CUDA in the SVT env"))
+    out.append(Check(OK if has_ort_cuda else WARN, "ONNX Runtime CUDA",
+                     ", ".join(providers) or "no providers",
+                     "" if has_ort_cuda else "pose estimation will run on CPU (slower); "
+                     "check onnxruntime-gpu matches the node's CUDA version"))
+
+
+def check_detector_weights(out: list) -> None:
+    yolo = ROOT / "data" / "model_cache" / "ultralytics" / "yolov8s-worldv2.pt"
+    out.append(Check(OK if yolo.exists() else FAIL, "YOLO-World weights",
+                     str(yolo) if yolo.exists() else f"{yolo} missing",
+                     "bash hpc/setup_svt_env.sh (caches weights; GPU nodes may lack internet)"))
+    pose_dir = Path(os.environ.get("TORCH_HOME", ROOT / "data" / "model_cache" / "rtmlib"))
+    onnx = list((pose_dir / "hub" / "checkpoints").glob("*.onnx"))
+    out.append(Check(OK if len(onnx) >= 2 else FAIL, "RTMPose + person detector weights",
+                     f"{len(onnx)} ONNX files in {pose_dir / 'hub' / 'checkpoints'}",
+                     "bash hpc/setup_svt_env.sh"))
+    clip_dir = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "clip"
+    clip = list(clip_dir.glob("*.pt"))
+    out.append(Check(OK if clip else WARN, "CLIP text encoder (YOLO-World)",
+                     ", ".join(p.name for p in clip) or f"nothing in {clip_dir}",
+                     "bash hpc/setup_svt_env.sh; without it GPU nodes need internet"))
+
+
+# ------------------------------------------------------------------------- AGQA data
+def check_downloads(out: list) -> None:
+    videos = AGQA / "videos"
+    n_videos = len(list(videos.glob("*.mp4"))) if videos.exists() else 0
+    marker = (videos / ".download_complete").exists()
+    if marker and n_videos >= CHARADES_VIDEOS:
+        out.append(Check(OK, "Charades videos", f"{n_videos} mp4 in {videos}"))
+    elif n_videos:
+        out.append(Check(WARN, "Charades videos", f"{n_videos} of {CHARADES_VIDEOS}, "
+                         "download not finished", "wait for, or rerun, "
+                         "sbatch hpc/agqa_download.sbatch videos"))
+    else:
+        out.append(Check(FAIL, "Charades videos", f"none in {videos}",
+                         "sbatch hpc/agqa_download.sbatch videos"))
+
+    parts = list((AGQA / "downloads").glob("*.part*")) if (AGQA / "downloads").exists() else []
+    if parts:
+        done = sum(p.stat().st_size for p in parts)
+        out.append(Check(WARN, "video download in progress",
+                         f"{len(parts)} part files, {gb(done)} so far",
+                         "if no agqa-download job is running, rerun it to resume"))
+
+    for name, size in QUESTION_FILES.items():
+        path = AGQA / "questions" / name
+        actual = path.stat().st_size if path.exists() else None
+        if actual == size:
+            out.append(Check(OK, f"questions {name}", gb(size)))
+        else:
+            out.append(Check(FAIL, f"questions {name}",
+                             "missing" if actual is None else f"{actual} bytes, expected {size}",
+                             "rm -rf data/agqa/questions; sbatch hpc/agqa_download.sbatch "
+                             "questions"))
+
+    vocab = AGQA / "questions" / "answer_vocabulary.json"
+    try:
+        groups = json.loads(vocab.read_text()).get("groups", {})
+        out.append(Check(OK if groups else FAIL, "answer vocabulary",
+                         f"{len(groups)} groups", "" if groups else f"delete {vocab} and rerun "
+                         "sbatch hpc/agqa_select.sbatch"))
+    except FileNotFoundError:
+        out.append(Check(WARN, "answer vocabulary", "not built yet",
+                         "sbatch hpc/agqa_select.sbatch (eval_agqa also builds it)"))
+    except (OSError, ValueError) as error:
+        out.append(Check(FAIL, "answer vocabulary", str(error),
+                         f"delete {vocab} and rerun sbatch hpc/agqa_select.sbatch"))
+
+    genome = AGQA / "action_genome"
+    wrong = [name for name, size in ACTION_GENOME_FILES.items()
+             if not (genome / name).exists() or (genome / name).stat().st_size != size]
+    if not wrong:
+        out.append(Check(OK, "Action Genome annotations", f"5 files in {genome}"))
+    else:
+        out.append(Check(WARN, "Action Genome annotations",
+                         f"missing or wrong size: {', '.join(wrong)}",
+                         "sbatch hpc/agqa_download.sbatch action_genome (not needed for SVTs)"))
+
+
+def svt_complete(path: Path) -> bool:
+    """Same rule as experiments.svt_generation.pipeline.is_complete_svt."""
+    try:
+        with path.open(encoding="utf-8") as stream:
+            meta = json.loads(stream.readline()).get("_meta", {})
+    except (OSError, ValueError, AttributeError):
+        return False
+    return (meta.get("schema_version") == SVT_SCHEMA and meta.get("tracked") is False
+            and meta.get("complete") is True)
+
+
+def check_svts(out: list) -> None:
+    listing = AGQA / "svt_videos.txt"
+    if not listing.exists():
+        out.append(Check(SKIP, "SVT video list", "not created yet",
+                         "sbatch hpc/agqa_select.sbatch (or bash hpc/prepare_agqa.sh)"))
+        return
+    listed = listing.read_text().split()
+    absent = [v for v in listed if not (AGQA / "videos" / f"{v}.mp4").exists()]
+    out.append(Check(FAIL if absent else OK, "SVT video list",
+                     f"{len(listed)} videos" + (f"; {len(absent)} have no mp4, e.g. "
+                                                f"{absent[0]}" if absent else ""),
+                     "rerun sbatch hpc/agqa_select.sbatch after the video download"
+                     if absent else ""))
+    svt_dir = AGQA / "svt"
+    done = [v for v in listed if svt_complete(svt_dir / f"{v}.svt.jsonl")]
+    missing = len(listed) - len(done)
+    out.append(Check(OK if not missing else WARN, "SVTs", f"{len(done)} / {len(listed)} complete",
+                     "" if not missing else "if no agqa-svt jobs are running: "
+                     "bash hpc/prepare_agqa.sh with SKIP_DOWNLOAD=1 resumes"))
+    if done:
+        sizes = [(svt_dir / f"{v}.svt.jsonl").stat().st_size for v in done]
+        out.append(Check(OK, "SVT size", f"{gb(sum(sizes))} total, "
+                         f"{sum(sizes) / len(sizes) / 1e6:.1f} MB per video"))
+    failures = svt_dir / "failures.jsonl"
+    if failures.exists():
+        lines = failures.read_text().splitlines()
+        if lines:
+            last = json.loads(lines[-1]).get("error", "")[:160]
+            out.append(Check(WARN, "SVT failures", f"{len(lines)} logged; latest: {last}",
+                             f"see {failures}"))
+    stale = list(svt_dir.glob(".*.part")) if svt_dir.exists() else []
+    if stale:
+        out.append(Check(WARN, "unfinished SVT files", f"{len(stale)} .part files",
+                         "normal while jobs run; otherwise they are leftovers and safe to delete"))
+
+
+def check_jobs(out: list) -> None:
+    code, stdout, _ = run(["squeue", "-u", USER, "-h", "-o", "%i %j %T"], timeout=30)
+    if code != 0:
+        out.append(Check(SKIP, "Slurm jobs", "squeue unavailable"))
+        return
+    agqa = [line for line in stdout.splitlines() if " agqa-" in line]
+    out.append(Check(OK, "AGQA jobs in the queue",
+                     "; ".join(agqa) if agqa else "none (results above are final)"))
+
+
+def main(argv: list | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--gpu", action="store_true",
+                        help="require CUDA for the detectors (run on a GPU node)")
+    parser.add_argument("--quick", action="store_true",
+                        help="skip importing packages inside the container and SVT env")
+    parser.add_argument("--no-color", action="store_true")
+    args = parser.parse_args(argv)
+
+    report = Report()
+    check_repo(report.section("Repository"))
+    check_tools(report.section("Cluster tools and disk"))
+    check_container(report.section("vLLM container (planner / verifier)"), args.quick)
+    check_llm_weights(report.section(f"LLM weights in {HF_HOME}"))
+    check_svt_env(report.section("SVT generation environment"), args.quick, args.gpu)
+    check_detector_weights(report.section("Detector weights (needed offline on GPU nodes)"))
+    check_downloads(report.section(f"AGQA downloads in {AGQA}"))
+    check_svts(report.section("SVTs"))
+    check_jobs(report.section("Slurm"))
+    print(report.render(color=sys.stdout.isatty() and not args.no_color))
+    return 1 if report.failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

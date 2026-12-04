@@ -20,6 +20,12 @@ cd "${SLURM_SUBMIT_DIR:-$(dirname "$0")/..}"
 source hpc/agqa_guard.sh
 source hpc/common.sh
 
+for what in videos questions; do
+  [ -f "data/agqa/$what/.download_complete" ] || {
+    echo "data/agqa/$what has not finished downloading; run hpc/agqa_download.sbatch $what" >&2
+    exit 1; }
+done
+
 args=(--scope "${SCOPE:-test}" --seed "${SEED:-42}")
 [ -n "${MAX_VIDEOS:-}" ] && args+=(--max-videos "$MAX_VIDEOS")
 

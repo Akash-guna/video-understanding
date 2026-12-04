@@ -62,6 +62,15 @@ cpu=()
 submit() { local id; id=$(sbatch --parsable "$@"); echo "${id%%;*}"; }
 
 after=()
+if [ "${SKIP_DOWNLOAD:-0}" = 1 ]; then
+  # Nothing waits on a download that is still running, so require finished ones.
+  for what in videos questions; do
+    [ -f "data/agqa/$what/.download_complete" ] || {
+      echo "SKIP_DOWNLOAD=1, but data/agqa/$what is not finished downloading." >&2
+      echo "Wait for its agqa-download job (squeue -u \$USER), or drop SKIP_DOWNLOAD=1." >&2
+      exit 1; }
+  done
+fi
 if [ "${SKIP_DOWNLOAD:-0}" != 1 ]; then
   videos=$(submit ${cpu[@]+"${cpu[@]}"} hpc/agqa_download.sbatch videos)
   questions=$(submit ${cpu[@]+"${cpu[@]}"} hpc/agqa_download.sbatch questions)

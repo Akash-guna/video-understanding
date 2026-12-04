@@ -30,15 +30,24 @@ mkdir -p "$CONTAINER_PYUSER"   # --user installs land here, not in ~/.local (see
 # --no-deps avoids changing the container's NumPy/PyTorch stack.
 if ! $CT exec -B "$SCRATCH_DIR" "$SIF" python3 -c "import av" >/dev/null 2>&1; then
   echo "installing PyAV for direct video inspection"
-  $CT exec -B "$SCRATCH_DIR" "$SIF" python3 -m pip install --user --no-deps "av>=14"
+  $CT exec -B "$SCRATCH_DIR" "$SIF" python3 -m pip install --user --no-deps --no-warn-script-location "av>=14"
 fi
 $CT exec -B "$SCRATCH_DIR" "$SIF" python3 -c "import av; print('PyAV', av.__version__)"
 
 # Optional paired-evaluation dashboard support. The evaluator imports this only
 # when --wandb-project is supplied.
+# Packages in CONTAINER_PYUSER take priority over the container's own, so pin every
+# dependency to the version the container already ships: otherwise pip upgrades shared
+# packages (e.g. opentelemetry, which vLLM and lmcache need at older versions).
 if ! $CT exec -B "$SCRATCH_DIR" "$SIF" python3 -c "import wandb" >/dev/null 2>&1; then
-  echo "installing Weights & Biases evaluation logging"
-  $CT exec -B "$SCRATCH_DIR" "$SIF" python3 -m pip install --user "wandb>=0.18"
+  echo "installing Weights & Biases evaluation logging (pinned to the container's packages)"
+  constraints="$CONTAINER_PYUSER/container-constraints.txt"
+  $CT exec -B "$SCRATCH_DIR" --env PYTHONNOUSERSITE=1 "$SIF" \
+    python3 -m pip list --format=freeze 2>/dev/null | grep -E '^[A-Za-z0-9_.-]+==' > "$constraints"
+  $CT exec -B "$SCRATCH_DIR" "$SIF" python3 -m pip install --user --no-warn-script-location \
+      -c "$constraints" "wandb>=0.18" \
+    || echo "WARNING: no wandb release fits the container's packages; skipping it" \
+            "(only needed for eval_agqa --wandb-project)"
 fi
 
 # 2) weights (compute nodes run with HF_HUB_OFFLINE=1, so download here)

@@ -219,6 +219,19 @@ for name in ("vllm", "openai", "pydantic", "numpy", "PIL", "av", "wandb"):
         out[name] = getattr(module, "__version__", "ok")
     except Exception as error:
         out[name] = "ERROR " + repr(error)[:200]
+try:
+    import site, sys
+    from importlib import metadata
+    user_site = site.getusersitepackages()
+    others = [p for p in sys.path if p and p != user_site]
+    def versions(paths):
+        return {(d.metadata["Name"] or "").lower(): d.version
+                for d in metadata.distributions(path=paths)}
+    mine, base = versions([user_site]), versions(others)
+    out["_shadowed"] = sorted(f"{n} {v} over {base[n]}" for n, v in mine.items()
+                              if n in base and base[n] != v)
+except Exception as error:
+    out["_shadowed"] = ["could not check: " + repr(error)[:100]]
 print(json.dumps(out))
 """
 
@@ -244,6 +257,14 @@ def check_container(out: list, quick: bool) -> None:
         out.append(Check(FAIL, "container packages", (stderr or stdout).strip()[-300:],
                          "bash hpc/setup.sh"))
         return
+    shadowed = found.pop("_shadowed", [])
+    if shadowed:
+        out.append(Check(FAIL, "container packages overridden", "; ".join(shadowed),
+                         f"packages in {CONTAINER_PYUSER} replace the container's own and can "
+                         f"break vLLM: rm -rf {CONTAINER_PYUSER} && env -u HF_HOME bash "
+                         "hpc/setup.sh"))
+    else:
+        out.append(Check(OK, "container packages overridden", "none"))
     optional = {"wandb": "only for --wandb-project"}
     for name, version in found.items():
         if version.startswith("ERROR"):

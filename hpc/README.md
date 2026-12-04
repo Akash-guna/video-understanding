@@ -181,6 +181,16 @@ download Action Genome (CPU, 312 MB)                ├─> completeness check (
                                                     └─> back up SVTs to /archive (CPU)
 ```
 
+The repository can live anywhere, including your home folder, but `data/` must be on
+scratch (about 35 GB; home quotas are small). The scripts refuse to run otherwise. If your
+clone is not on scratch, point `data/` there once, from the repository root:
+
+```bash
+mkdir -p /scratch/$USER/video-understanding-data
+[ -d data ] && mv data/* /scratch/$USER/video-understanding-data/ && rmdir data
+ln -s /scratch/$USER/video-understanding-data data
+```
+
 Once, on a login node (needs internet), after `hpc/setup.sh`:
 
 ```bash

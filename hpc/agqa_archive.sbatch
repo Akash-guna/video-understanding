@@ -1,6 +1,7 @@
 #!/bin/bash
 # Back up the expensive outputs (SVTs, video list, answer vocabulary) to permanent storage,
-# because scratch deletes files that go unused for a while. CPU only.
+# because scratch deletes files that go unused for a while. CPU only. Goes to
+# /archive/$USER if the cluster has it, else ~/video-understanding-backups.
 # Videos and questions are not backed up: hpc/agqa_download.sbatch can fetch them again.
 #
 #   sbatch hpc/agqa_archive.sbatch
@@ -22,7 +23,12 @@ cd "${SLURM_SUBMIT_DIR:-$(dirname "$0")/..}"
 [ -f hpc/agqa_guard.sh ] || { echo "error: submit from the repository root (no hpc/ in $PWD)" >&2; exit 1; }
 source hpc/agqa_guard.sh
 
-ARCHIVE_DIR="${ARCHIVE_DIR:-/archive/$USER/video-understanding}"
+# Permanent storage: /archive where the cluster has it, otherwise the home folder (not purged
+# like scratch; the compressed SVTs are a few hundred MB for the full AGQA test split).
+if [ -z "${ARCHIVE_DIR:-}" ]; then
+  if [ -d "/archive/$USER" ]; then ARCHIVE_DIR="/archive/$USER/video-understanding"
+  else ARCHIVE_DIR="$HOME/video-understanding-backups"; fi
+fi
 if ! mkdir -p "$ARCHIVE_DIR" 2>/dev/null; then
   echo "cannot create $ARCHIVE_DIR; set ARCHIVE_DIR to a permanent location" >&2; exit 1
 fi

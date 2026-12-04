@@ -7,7 +7,7 @@
 #                               ├─> select videos + answer vocabulary (CPU)
 #   download questions (CPU) ───┘        └─> SVT generation, NUM_SHARDS GPU tasks
 #   download Action Genome (CPU)                  ├─> completeness check (CPU)
-#                                                 └─> back up SVTs to /archive (CPU)
+#                                                 └─> back up SVTs (CPU)
 #
 #   bash hpc/prepare_agqa.sh                    # all test-split videos, 8 GPU shards
 #   MAX_VIDEOS=200 bash hpc/prepare_agqa.sh     # a seeded sample of 200 test videos
@@ -22,7 +22,7 @@
 #   CPU_PARTITION         override the CPU partition set in the scripts (n2c48m24)
 #   SKIP_DOWNLOAD=1       skip the download jobs
 #   SKIP_ACTION_GENOME=1  skip the Action Genome annotations (not needed for SVTs)
-#   ARCHIVE_DIR           backup location (default /archive/$USER/video-understanding)
+#   ARCHIVE_DIR           backup location (default /archive/$USER/..., else ~/video-understanding-backups)
 #   SKIP_ARCHIVE=1        skip the backup job
 #   FORCE=1               submit even if the free-space check fails
 #

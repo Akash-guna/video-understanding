@@ -178,7 +178,7 @@ download videos (CPU, 16.3 GB) ───┐
                                   ├─> select videos + answer vocabulary (CPU)
 download questions (CPU, 142 MB) ─┘        └─> SVT generation, NUM_SHARDS GPU tasks
 download Action Genome (CPU, 312 MB)                ├─> completeness check (CPU)
-                                                    └─> back up SVTs to /archive (CPU)
+                                                    └─> back up SVTs (CPU)
 ```
 
 The repository can live anywhere, including your home folder, but `data/` must be on
@@ -214,7 +214,7 @@ bash hpc/prepare_agqa.sh                              # every test-split video, 
 | `CPU_PARTITION` | `n2c48m24` | partition for the CPU jobs; the cluster requires one (`sinfo -s` lists them) |
 | `SKIP_DOWNLOAD=1` | off | skip the download jobs |
 | `SKIP_ACTION_GENOME=1` | off | skip the Action Genome annotations |
-| `ARCHIVE_DIR` | `/archive/$USER/video-understanding` | where SVT backups go |
+| `ARCHIVE_DIR` | `/archive/$USER/video-understanding` if it exists, else `~/video-understanding-backups` | where SVT backups go |
 | `SKIP_ARCHIVE=1` | off | skip the backup job |
 | `FORCE=1` | off | submit even if the free-space check fails |
 

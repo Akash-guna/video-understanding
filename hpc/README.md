@@ -169,20 +169,22 @@ $CT exec --nv -B "$SCRATCH_DIR" "$SIF" python3 -m svt_agent.run \
 
 ## 9. Prepare AGQA data (videos, questions, SVTs)
 
-One command submits the whole pipeline as dependent jobs. CPU jobs download in
-parallel; then GPU array tasks generate SVTs in parallel; then a CPU job checks them.
+One command submits the whole pipeline as dependent jobs. The three downloads run in
+parallel on CPU nodes, and the 16 GB video zip itself is fetched over 8 parallel
+connections. GPU array tasks then generate SVTs in parallel.
 
 ```text
-download videos (CPU, 16.3 GB) ──┐
-                                 ├─> select videos + answer vocabulary (CPU)
-download questions (CPU, 142 MB)─┘        └─> SVT generation, NUM_SHARDS GPU tasks
-                                                   └─> completeness check (CPU)
+download videos (CPU, 16.3 GB) ───┐
+                                  ├─> select videos + answer vocabulary (CPU)
+download questions (CPU, 142 MB) ─┘        └─> SVT generation, NUM_SHARDS GPU tasks
+download Action Genome (CPU, 312 MB)                ├─> completeness check (CPU)
+                                                    └─> back up SVTs to /archive (CPU)
 ```
 
 Once, on a login node (needs internet), after `hpc/setup.sh`:
 
 ```bash
-bash hpc/setup_svt_env.sh     # YOLO-World + RTMPose environment on scratch, weights cached
+bash hpc/setup_svt_env.sh     # YOLO-World + RTMPose + gdown on scratch, weights cached
 ```
 
 Then:
@@ -196,23 +198,47 @@ bash hpc/prepare_agqa.sh                              # every test-split video, 
 | --- | --- | --- |
 | `NUM_SHARDS` | 8 | GPU array tasks; each loads the models once and takes every Nth video |
 | `MAX_PARALLEL` | 4 | GPU tasks allowed to run at the same time |
+| `PARTS` | 8 | parallel connections for the video download |
 | `SCOPE` | `test` | `test`: videos with test-split questions; `all`: all 9,848 videos |
 | `MAX_VIDEOS`, `SEED` | all, 42 | seeded sample; the same values in `eval_agqa` select the same videos |
 | `CPU_PARTITION` | cluster default | partition for the CPU jobs (`sinfo` lists them) |
 | `SKIP_DOWNLOAD=1` | off | skip the download jobs |
+| `SKIP_ACTION_GENOME=1` | off | skip the Action Genome annotations |
+| `ARCHIVE_DIR` | `/archive/$USER/video-understanding` | where SVT backups go |
+| `SKIP_ARCHIVE=1` | off | skip the backup job |
+| `FORCE=1` | off | submit even if the free-space check fails |
 
-If compute nodes have no internet, download on a login node first and skip that step:
+What lands where (all ignored by Git, and matching the `eval_agqa` defaults):
+
+| Path | Contents | Size |
+| --- | --- | --- |
+| `data/agqa/videos/` | Charades 480p videos | 16 GB (plus the 16 GB zip while unpacking) |
+| `data/agqa/questions/` | `train_balanced.txt`, `test_balanced.txt`, `answer_vocabulary.json` | 2.3 GB |
+| `data/agqa/action_genome/` | Action Genome frame annotations (`frame_list.txt`, `*.pkl`, class lists) | 312 MB |
+| `data/agqa/svt/` | one `VIDEO.svt.jsonl` per selected video, plus `failures.jsonl` | measured by the first run |
+| `data/agqa/svt_videos.txt`, `svt_missing.txt` | selected videos; those still without an SVT | small |
+
+The script checks free disk space before submitting (about 42 GB for a fresh run) and
+prints `myquota`. If compute nodes have no internet, download on a login node first:
 
 ```bash
-bash hpc/agqa_download.sbatch questions && bash hpc/agqa_download.sbatch videos
+for what in questions action_genome videos; do bash hpc/agqa_download.sbatch $what; done
 SKIP_DOWNLOAD=1 bash hpc/prepare_agqa.sh
 ```
 
-Everything resumes: downloads continue where they stopped, finished inputs and SVTs are
-skipped, so rerunning the script after a failure or timeout only does the remaining work.
-`data/agqa/svt_missing.txt` lists videos still without an SVT after the check;
-`data/agqa/svt/failures.jsonl` records per-video errors. Output layout matches the
-`eval_agqa` defaults: `data/agqa/{videos,questions,svt}`.
+**Resuming.** Every step can be rerun: each download connection resumes its own byte
+range, the reassembled zip is CRC-checked before unpacking, and finished inputs and SVTs
+are skipped. Rerunning the script after a failure or timeout only does the remaining work.
+`data/agqa/svt/failures.jsonl` records per-video errors.
+
+**Backups.** Scratch deletes files that go unused for a while, and SVTs cost GPU time, so
+the last job copies the SVTs, the video list and the answer vocabulary into a dated
+archive under `ARCHIVE_DIR`. Restore from the repository root with
+`tar -xzf <ARCHIVE_DIR>/agqa_svt_<timestamp>.tar.gz`. Videos and questions are not backed
+up; the download job fetches them again.
+
+**Licences.** Charades videos are for non-commercial research use only; keep them off
+public storage. Cite AGQA and Action Genome when publishing results.
 
 ## Troubleshooting
 

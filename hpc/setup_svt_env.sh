@@ -30,6 +30,8 @@ PY="$ENV_DIR/bin/python"
 # Swap the CPU ONNX Runtime for the CUDA build so pose estimation also uses the GPU.
 "$PY" -m pip uninstall -y onnxruntime
 "$PY" -m pip install "onnxruntime-gpu>=1.17,<2"
+# gdown fetches the Action Genome annotations from their public Google Drive folder.
+"$PY" -m pip install "gdown>=5"
 
 # Fetch the weights now, since GPU nodes may have no internet. They are cached under
 # data/model_cache/ in this repository (CLIP text weights go to ~/.cache).

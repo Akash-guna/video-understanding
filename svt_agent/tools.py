@@ -83,8 +83,12 @@ class ToolBox:
                                "such as 'person' or 'person.right_wrist'.",
                 "parameters": {"type": "object", "properties": {
                     "query": {"enum": ["when", "count", "first", "argmin", "argmax"]},
-                    "condition": {"type": "object"},
-                    "signal": {"type": "object"},
+                    "condition": {"type": "object", "description": (
+                        "For when/count/first. An object with an \"op\" key: present, "
+                        "lt, gt, and, or, not; see the system prompt for each shape.")},
+                    "signal": {"type": "object", "description": (
+                        "For argmin/argmax. An object with an \"op\" key: distance, iou, "
+                        "speed, in_region; see the system prompt for each shape.")},
                     "window": {"type": "array", "items": {"type": ["number", "null"]},
                                "minItems": 2, "maxItems": 2},
                     "min_duration": {"type": "number", "minimum": 0},

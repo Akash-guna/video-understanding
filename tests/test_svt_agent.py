@@ -71,6 +71,39 @@ def test_schema_errors_are_readable():
     assert "signal" in str(e.value)
 
 
+@pytest.mark.parametrize("args, says", [
+    # Queries Qwen3.5-4B sent in a tracked-mode GPU smoke test, with no "op" anywhere.
+    ({"query": "first", "condition": {"and": [
+        {"signal": "person_1.right_wrist.in_region", "in_region": True}]}},
+     'condition is missing "op"'),
+    ({"query": "argmin", "signal": {"entity": "person_1.right_ankle", "distance_to": "ball_1"}},
+     'signal is missing "op"'),
+    ({"query": "first", "condition": {"op": "near"}}, "condition has unknown op 'near'"),
+])
+def test_compact_errors_show_the_expected_shape(args, says):
+    with pytest.raises(ValueError) as error:
+        dsl.parse_compact_query(args)
+    message = str(error.value)
+    assert says in message and '"op":' in message and "e.g." in message
+
+
+def test_compact_condition_sent_as_json_string_is_accepted(svt):
+    condition = {"op": "lt", "value": 0.1, "signal": {
+        "op": "distance", "a": "person_1.right_wrist", "b": "door_1"}}
+    query = dsl.parse_compact_query({"query": "count", "condition": json.dumps(condition)})
+    assert query == dsl.parse_compact_query({"query": "count", "condition": condition})
+
+
+def test_tracked_prompt_spells_out_the_query_grammar():
+    from svt_agent.prompts import planner_system
+
+    prompt = planner_system("fewshot", svt_mode="tracked")
+    for shape in ('{"op":"distance","a":"person_1.right_wrist"', '{"op":"speed"',
+                  '{"op":"present","entity":', '{"query":"argmin"|"argmax","signal":SIGNAL}'):
+        assert shape in prompt
+    assert '"op":"speed"' not in planner_system("fewshot", svt_mode="class")
+
+
 def test_unknown_part_message(svt):
     with pytest.raises(ValueError, match="Available"):
         Executor(svt).run({"q": {"query": "argmin", "signal": {

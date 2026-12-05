@@ -186,9 +186,33 @@ def _compact_ref(value: str) -> dict:
     return {"entity": value}
 
 
+SIGNAL_HELP = ('a signal is {"op":OP,...} with OP one of distance, iou, speed, in_region, '
+               'e.g. {"op":"distance","a":"person.right_wrist","b":"cup"}')
+CONDITION_HELP = ('a condition is {"op":OP,...} with OP one of present, lt, gt, and, or, not, '
+                  'e.g. {"op":"lt","value":0.1,"signal":{"op":"distance",'
+                  '"a":"person.right_wrist","b":"cup"}} or {"op":"present","entity":"cup"}')
+
+
+def _decoded(value):
+    """Models sometimes send a nested object as a JSON string; accept it."""
+
+    if isinstance(value, str) and value.lstrip().startswith("{"):
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            pass
+    return value
+
+
+def _unknown_op(kind: str, op, help_text: str) -> ValueError:
+    found = "is missing \"op\"" if op is None else f"has unknown op '{op}'"
+    return ValueError(f"{kind} {found}; {help_text}")
+
+
 def _compact_signal(value: dict) -> dict:
+    value = _decoded(value)
     if not isinstance(value, dict):
-        raise ValueError("signal must be an object")
+        raise ValueError(f"signal must be an object; {SIGNAL_HELP}")
     op = value.get("op")
     out = {"op": op}
     if op in ("distance", "iou"):
@@ -205,13 +229,14 @@ def _compact_signal(value: dict) -> dict:
     elif op == "in_region":
         out.update(a=_compact_ref(value.get("a")), region=value.get("region"))
     else:
-        raise ValueError(f"unknown signal op '{op}'")
+        raise _unknown_op("signal", op, SIGNAL_HELP)
     return out
 
 
 def _compact_condition(value: dict) -> dict:
+    value = _decoded(value)
     if not isinstance(value, dict):
-        raise ValueError("condition must be an object")
+        raise ValueError(f"condition must be an object; {CONDITION_HELP}")
     op = value.get("op")
     if op == "present":
         return {"op": op, "a": _compact_ref(value.get("entity"))}
@@ -222,7 +247,7 @@ def _compact_condition(value: dict) -> dict:
         return {"op": op, "args": [_compact_condition(item) for item in value.get("args", [])]}
     if op == "not":
         return {"op": op, "arg": _compact_condition(value.get("arg"))}
-    raise ValueError(f"unknown condition op '{op}'")
+    raise _unknown_op("condition", op, CONDITION_HELP)
 
 
 def parse_compact_query(args: dict) -> QuerySVT:

@@ -1,0 +1,98 @@
+#!/bin/bash
+# Paired AGQA evaluation on one GPU: start vLLM once, then run svt_agent.eval_agqa for each
+# variant on the same seeded questions, so the variants compare question for question.
+# Each run also scores the video-only baseline, so the model is served with image input on.
+#
+#   sbatch hpc/eval_agqa.slurm                               # 4B, 20 videos, base vs examples
+#   MAX_VIDEOS=100 sbatch hpc/eval_agqa.slurm
+#   MODEL_KEY=qwen35-9b VARIANTS="examples" sbatch hpc/eval_agqa.slurm
+#   tail -f logs/eval_agqa_<jobid>.out
+#
+# Settings (environment variables):
+#   MODEL_KEY            preset from hpc/common.sh (default qwen35-4b)
+#   MAX_VIDEOS, SEED     seeded video sample (default 20, 42)
+#   QUESTIONS_PER_VIDEO  default 1
+#   THINKING             off | low | medium | xhigh (default off)
+#   VARIANTS             any of: base examples examples-chat (default "base examples")
+#   EXAMPLES             example file (default svt_agent/examples.json)
+#   OUT_ROOT             default results/agqa; one subfolder per setting, so a rerun resumes
+#   EXTRA_ARGS           passed through to eval_agqa, e.g. "--max-steps 12 --verbose"
+#
+#SBATCH --job-name=eval-agqa
+#SBATCH --gres=gpu:a100:1
+#SBATCH --partition=c12m85-a100-1    # A100 40GB, gres gpu:a100:1
+#SBATCH --account=csci_ga_2271-2026fa
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=64G
+#SBATCH --time=04:00:00
+#SBATCH --output=logs/eval_agqa_%j.out
+
+set -euo pipefail
+# sbatch runs a copy of this script, so locate the repo via the submit dir.
+source "${SLURM_SUBMIT_DIR:-.}/hpc/common.sh"
+cd "$PROJ_DIR"
+
+MODEL_KEY="${MODEL_KEY:-qwen35-4b}"
+MAX_VIDEOS="${MAX_VIDEOS:-20}"
+SEED="${SEED:-42}"
+QUESTIONS_PER_VIDEO="${QUESTIONS_PER_VIDEO:-1}"
+THINKING="${THINKING:-off}"
+VARIANTS="${VARIANTS:-base examples}"
+EXAMPLES="${EXAMPLES:-svt_agent/examples.json}"
+OUT_ROOT="${OUT_ROOT:-results/agqa}"
+EXTRA_ARGS="${EXTRA_ARGS:-}"
+export TEXT_ONLY=0   # the video-only baseline sends frames
+
+for need in data/agqa/questions/test_balanced.txt data/agqa/questions/answer_vocabulary.json \
+            data/agqa/svt; do
+  [ -e "$need" ] || { echo "missing $need: run hpc/prepare_agqa.sh first" >&2; exit 1; }
+done
+for variant in $VARIANTS; do
+  case "$variant" in
+    base|examples|examples-chat) ;;
+    *) echo "unknown variant '$variant' (use base, examples, examples-chat)" >&2; exit 1 ;;
+  esac
+done
+
+PORT=$((8000 + SLURM_JOB_ID % 1000))
+start_vllm "$MODEL_KEY" "$PORT"
+trap 'kill $VLLM_PID 2>/dev/null || true' EXIT
+
+setting="${MODEL_KEY}_v${MAX_VIDEOS}x${QUESTIONS_PER_VIDEO}_s${SEED}_think-${THINKING}"
+dirs=()
+mkdir -p "$OUT_ROOT/$setting"
+for variant in $VARIANTS; do
+  out="$OUT_ROOT/$setting/$variant"
+  args=()
+  case "$variant" in
+    examples)      args=(--examples "$EXAMPLES" --examples-format system) ;;
+    examples-chat) args=(--examples "$EXAMPLES" --examples-format chat) ;;
+  esac
+  echo "=== $variant -> $out ==="
+  # shellcheck disable=SC2086
+  if $CT exec -B "$SCRATCH_DIR" "$SIF" python3 -m svt_agent.eval_agqa \
+      --base-url "http://localhost:$PORT/v1" --model svt-llm \
+      --max-videos "$MAX_VIDEOS" --questions-per-video "$QUESTIONS_PER_VIDEO" \
+      --seed "$SEED" --thinking "$THINKING" --out-dir "$out" ${args[@]+"${args[@]}"} $EXTRA_ARGS \
+      > "$out.log" 2>&1; then
+    dirs+=("$out")
+  else
+    echo "run failed: $variant (log: $out.log)"; tail -20 "$out.log"
+  fi
+done
+
+# Side-by-side summary of the finished runs.
+[ ${#dirs[@]} -gt 0 ] || exit 1
+python3 - "${dirs[@]}" <<'EOF'
+import json, sys
+from pathlib import Path
+rows = [("run", "n", "SVT acc", "video acc", "SVT tokens", "video tokens", "SVT images", "video images")]
+for d in sys.argv[1:]:
+    s = json.loads((Path(d) / "summary.json").read_text())
+    v, o = s["svt"], s["video_only"]
+    rows.append((Path(d).name, s["questions_completed"], v["accuracy"], o["accuracy"],
+                 v["total_tokens"], o["total_tokens"], v["images_sent"], o["images_sent"]))
+widths = [max(len(str(r[i])) for r in rows) for i in range(len(rows[0]))]
+for r in rows:
+    print("  ".join(str(c).ljust(w) for c, w in zip(r, widths)))
+EOF

@@ -266,6 +266,21 @@ up; the download job fetches them again.
 **Licences.** Charades videos are for non-commercial research use only; keep them off
 public storage. Cite AGQA and Action Genome when publishing results.
 
+### Evaluating on AGQA
+
+`hpc/eval_agqa.slurm` starts vLLM once and runs `svt_agent.eval_agqa` for each variant on
+the same seeded questions. Every run also scores the video-only baseline, so the model is
+served with image input on. Results go to
+`results/agqa/<model>_v<videos>x<questions>_s<seed>_think-<mode>/<variant>/`, and the log
+ends with a side-by-side accuracy, token and image table. Rerunning the same settings
+resumes from the questions already answered.
+
+```bash
+sbatch hpc/eval_agqa.slurm                                  # 4B, 20 videos: base vs examples
+MAX_VIDEOS=100 VARIANTS="base examples examples-chat" sbatch hpc/eval_agqa.slurm
+MODEL_KEY=qwen35-9b THINKING=low sbatch hpc/eval_agqa.slurm
+```
+
 ## Troubleshooting
 
 | Symptom | Cause | Fix |

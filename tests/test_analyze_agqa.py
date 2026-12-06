@@ -82,7 +82,7 @@ def test_measures_from_a_real_trace(run_dir):
     assert video["sequences"]["q1"] == "GIS"
     assert svt["stops"] == {"forced": 2} and video["stops"] == {"answered": 2}
     assert svt["tools"]["query_svt"] == 6 and svt["failed"]["query_svt"] == 2
-    assert "'distance' is a signal, not a condition" in next(iter(svt["errors"]))
+    assert "query_svt: invalid query: 'distance' is a signal" in next(iter(svt["errors"]))
     assert (svt["guided"], svt["inspections"], svt["blind"]) == (2, 4, 0)
     assert video["inspections"] == 2 and video["guided"] == 0 and video["blind"] == 2
     assert svt["repeats"] == 2  # one repeated query per question
@@ -110,6 +110,19 @@ def test_chat_format_examples_are_not_counted(run_dir):
             {"role": "tool", "tool_call_id": "demo", "content": "{}"}]
     trace["messages"][1:1] = demo  # after the system prompt, as render_chat places them
     assert az.sequence(az.tool_events(trace)) == "LqQFFQ|S"
+
+
+def test_empty_svt_results_are_marked(run_dir):
+    trace_path = run_dir / "traces" / "q1.svt.json"
+    trace = json.loads(trace_path.read_text())
+    for message in trace["messages"]:  # make the working query return nothing
+        if message["role"] == "tool" and '"count": 3' in message["content"]:
+            message["content"] = json.dumps({"id": "r1", "more": False, "at": [], "count": 0})
+            break
+    trace_path.write_text(json.dumps(trace))
+    result = az.analyze(az.load_run(run_dir), tolerance=1.0)
+    assert result["modes"]["svt"]["sequences"]["q1"] == "LqoFFQ|S"
+    assert result["modes"]["svt"]["empty"]["query_svt"] == 1
 
 
 def test_sign_test():

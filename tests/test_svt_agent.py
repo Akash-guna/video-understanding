@@ -324,12 +324,13 @@ def test_submit_answer_is_terminal_and_canonical(svt):
 def test_plain_text_answer_is_rejected_when_choices_are_required(svt):
     result = run_agent(
         "What did they take?", svt, ScriptedChat([
-            Reply("The person took a bag."), Reply("Still a bag."),  # ignores the final turn
+            Reply("The person took a bag."),
+            Reply("Still a bag."), Reply("A bag."),  # ignores the final turn and its retry
         ]),
         verify=False, answer_choices=["bag", "shoe"], max_steps=1,
     )
     assert result.answer is None
-    assert result.raw_answer == "Still a bag."
+    assert result.raw_answer == "A bag."
     assert result.stop_reason == "missing_submit_answer"
 
 
@@ -373,6 +374,44 @@ def test_free_text_runs_get_a_final_plain_answer(svt):
     result = run_agent("q", svt, ScriptedChat(planner), verify=False, max_steps=2)
     assert offered[-1] == [] and result.answer == "a ball"
     assert result.stop_reason == "forced_answer"
+
+
+def test_tool_results_count_down_the_steps(svt):
+    planner, _ = _query_forever(Reply(None, [ToolCall(
+        "final", "submit_answer", json.dumps({"answer": "bag"}))]))
+    result = run_agent("q", svt, ScriptedChat(planner), verify=False,
+                       answer_choices=["bag", "shoe"], max_steps=3)
+    left = [json.loads(m["content"]).get("steps_left") for m in result.messages
+            if m["role"] == "tool"]
+    assert left[:3] == [2, 1, 0]
+
+
+def test_invalid_forced_label_gets_one_retry(svt):
+    replies = iter(["lamp", "shoe"])
+
+    def answer(messages, tools):
+        if [t["function"]["name"] for t in tools or []] == ["submit_answer"]:
+            return Reply(None, [ToolCall("f", "submit_answer",
+                                         json.dumps({"answer": next(replies)}))])
+        return Reply(None, [ToolCall("q", "list_entities", "{}")])
+
+    result = run_agent("q", svt, ScriptedChat(answer), verify=False,
+                       answer_choices=["bag", "shoe"], max_steps=2)
+    assert result.answer == "shoe" and result.stop_reason == "forced_answer"
+    assert any("Not accepted" in str(m.get("content")) for m in result.messages)
+
+
+def test_empty_svt_result_says_to_look_instead(svt):
+    from svt_agent.llm import CostLog
+    from svt_agent.tools import ToolBox
+
+    box = ToolBox(svt, CostLog())
+    never = {"query": "when", "condition": {"op": "lt", "value": -1, "signal": {
+        "op": "distance", "a": "person_1.right_wrist", "b": "door_1"}}}
+    out = box.call("query_svt", json.dumps(never))
+    assert out["at"] == [] and "inspect frames" in out["note"]
+    hit = dsl.compact_from_internal(gold("touch_count"))
+    assert "note" not in box.call("query_svt", json.dumps(hit))
 
 
 def test_answering_within_budget_has_no_extra_turn(svt):

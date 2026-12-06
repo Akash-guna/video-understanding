@@ -141,7 +141,7 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
                         "kind": "invalid_answer", "tool": tc.name,
                         "arguments": tc.arguments, "error": error,
                     })
-                    out = {"error": error}
+                    out = {"error": error, "steps_left": max_steps - step}
                 else:
                     out = {"accepted": True, "answer": answer}
                     stop, submitted = "answered", True
@@ -151,6 +151,10 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
                     break
                 continue
             out = tb.call(tc.name, tc.arguments)
+            # The budget in the system prompt alone did not stop runs from using every
+            # step; a countdown next to each result is harder to lose track of.
+            if isinstance(out, dict):
+                out["steps_left"] = max_steps - step
             msgs.append({"role": "tool", "tool_call_id": tc.id, "content": json.dumps(out)})
         if submitted:
             break
@@ -184,25 +188,35 @@ def _final_answer(planner, cost: CostLog, msgs: list[dict], answer_choices: list
         ask = ("You have no steps left. Reply now with a short plain-text answer based on the "
                "evidence so far, and no tool call.")
     msgs.append({"role": "user", "content": ask})
-    reply = planner.chat(msgs, tools)
-    cost.add("planner", getattr(planner, "model", "?"), reply)
-    msgs.append(reply.as_message(keep_reasoning))
-    if not answer_choices:
-        text = (reply.content or "").strip()
-        return (text or None), (text or raw_answer), ("forced_answer" if text else stop)
-    for tc in reply.tool_calls:
-        if tc.name != "submit_answer":
-            continue
-        raw, answer, error = _parse_submitted_answer(tc.arguments, answer_choices)
-        msgs.append({"role": "tool", "tool_call_id": tc.id,
-                     "content": json.dumps({"error": error} if error else
-                                           {"accepted": True, "answer": answer})})
-        if error:
-            cost.tool_errors.append({"kind": "invalid_answer", "tool": tc.name,
-                                     "arguments": tc.arguments, "error": error})
-            return None, raw or raw_answer, stop
-        return answer, raw, "forced_answer"
-    return None, (reply.content or "").strip() or raw_answer, stop
+    for attempt in range(2):  # one retry, since a refused label is easy to correct
+        reply = planner.chat(msgs, tools)
+        cost.add("planner", getattr(planner, "model", "?"), reply)
+        msgs.append(reply.as_message(keep_reasoning))
+        if not answer_choices:
+            text = (reply.content or "").strip()
+            return (text or None), (text or raw_answer), ("forced_answer" if text else stop)
+        error = "call submit_answer with one allowed label"
+        for tc in reply.tool_calls:
+            if tc.name != "submit_answer":
+                msgs.append({"role": "tool", "tool_call_id": tc.id, "content": json.dumps(
+                    {"error": "no steps left; only submit_answer is available"})})
+                continue
+            raw, answer, error = _parse_submitted_answer(tc.arguments, answer_choices)
+            msgs.append({"role": "tool", "tool_call_id": tc.id,
+                         "content": json.dumps({"error": error} if error else
+                                               {"accepted": True, "answer": answer})})
+            if error:
+                cost.tool_errors.append({"kind": "invalid_answer", "tool": tc.name,
+                                         "arguments": tc.arguments, "error": error})
+                raw_answer = raw or raw_answer
+                break
+            return answer, raw, "forced_answer"
+        else:
+            raw_answer = (reply.content or "").strip() or raw_answer
+        if attempt == 0:
+            msgs.append({"role": "user", "content": f"Not accepted: {error}. Call "
+                         "submit_answer once more with exactly one allowed label."})
+    return None, raw_answer, stop
 
 
 def _submit_answer_spec(answer_choices: list[str]) -> dict:

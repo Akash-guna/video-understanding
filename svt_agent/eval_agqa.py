@@ -689,8 +689,10 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     config = {
         # v2: the planner is told its step budget and gets a final submit_answer turn
         # when it runs out. v3: the query grammar states units and signal-vs-condition.
+        # v4: video tools clamp out-of-range times instead of refusing them, tool results
+        # carry steps_left, empty SVT results say so, the forced answer gets one retry.
         # Bumped so results from an older protocol are never resumed into a newer one.
-        "answer_protocol": "training_vocabulary_submit_answer_v3",
+        "answer_protocol": "training_vocabulary_submit_answer_v4",
         "question_file": str(args.question_file.resolve()),
         "train_question_file": str(args.train_question_file.resolve()),
         "answer_vocab_file": str(args.answer_vocab_file.resolve()),

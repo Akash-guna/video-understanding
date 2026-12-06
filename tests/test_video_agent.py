@@ -185,3 +185,55 @@ def test_real_video_metadata_and_timestamp_access(tmp_path):
     sampled = frames_at_times(video, [0, 1, 2])
     assert [x.frame for x in sampled] == [0, 2, 4]
     assert all(x.image.size == (64, 48) for x in sampled)
+
+
+class CharadesClip:
+    """913 frames at 29.97 fps: the true duration 30.4638 s rounds UP to 30.464."""
+
+    def info(self):
+        return VideoInfo(fps=29.97, width=480, height=360, n_frames=913)
+
+    def get(self, frame):
+        assert 0 <= frame < 913
+        return Image.new("RGB", (480, 360))
+
+
+def _clip_box():
+    seen = ScriptedChat(lambda m, t: Reply(json.dumps(
+        {"observation": "x", "relevant_times_s": [], "confidence": 1})))
+    return ToolBox(None, CostLog(), frames=CharadesClip(), verifier=seen, max_images_sent=None)
+
+
+def test_reported_duration_is_never_past_the_video():
+    info = _clip_box().call("get_video_info", "{}")
+    assert info["duration"] == 30.463 and info["duration"] <= 913 / 29.97
+    assert info["last_frame_s"] == 30.43
+
+
+def test_asking_for_the_reported_duration_works():
+    # The qwen35-4b video-only runs repeated exactly this call until out of steps.
+    box = _clip_box()
+    out = box.call("inspect_interval", json.dumps({"range": [0, 30.464], "ask": "what happens?"}))
+    assert "error" not in out and "clamped" in out["note"]
+    out = box.call("inspect_frames", json.dumps({"at": [30.464], "ask": "?"}))
+    assert "error" not in out and "clamped" in out["note"]
+
+
+def test_recoverable_video_arguments_are_adjusted_not_refused():
+    box = _clip_box()
+    out = box.call("inspect_interval", json.dumps({"range": [20, 100], "n": 10, "ask": "?"}))
+    assert "error" not in out and "n was set to 8" in out["note"]
+    assert len(box.video_inspections[-1]["sampled_at"]) == 8
+    assert max(box.video_inspections[-1]["sampled_at"]) <= 30.43
+    out = box.call("inspect_frames", json.dumps({"at": list(range(10)), "ask": "?"}))
+    assert "first 8" in out["note"] and len(box.video_inspections[-1]["sampled_at"]) == 8
+
+
+def test_video_arguments_that_are_real_mistakes_are_still_refused():
+    box = _clip_box()
+    assert "outside video duration" in box.call(
+        "inspect_frames", json.dumps({"at": [95], "ask": "?"}))["error"]
+    assert "start < end" in box.call(
+        "inspect_interval", json.dumps({"range": [40, 50], "ask": "?"}))["error"]
+    assert "range must be" in box.call(
+        "inspect_interval", json.dumps({"range": "all", "ask": "?"}))["error"]

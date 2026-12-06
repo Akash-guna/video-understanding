@@ -37,7 +37,8 @@ STOPS = {"answered": "answered", "forced_answer": "forced", "max_steps": "unansw
          "missing_submit_answer": "no label", "unparsed_tool_call": "unparsed", None: "error"}
 LEGEND = ("L list_entities  Q query_svt  R relate  G get_video_info  F inspect_frames  "
           "I inspect_interval  V verify  S submit_answer  T plain text  "
-          "| out of steps (forced turn follows); lowercase = the call failed")
+          "| out of steps (forced turn follows); lowercase = the call failed; "
+          "o = an SVT query or relate that ran but found nothing")
 
 
 # ---------------------------------------------------------------- loading
@@ -102,6 +103,18 @@ def _json(text: str):
 
 
 # ---------------------------------------------------------------- per-run measures
+def is_empty(event: dict) -> bool:
+    """An SVT call that ran but found nothing (same rule as svt_agent.tools)."""
+
+    result = event["result"]
+    if event["name"] not in ("query_svt", "relate") or not event["ok"] or not isinstance(
+            result, dict):
+        return False
+    if "matches" in result:
+        return not result["matches"]
+    return result.get("at") in (None, []) or result.get("count") == 0
+
+
 def sequence(events: list[dict]) -> str:
     out = []
     for event in events:
@@ -109,6 +122,8 @@ def sequence(events: list[dict]) -> str:
             out.append("T")
         elif event["name"] == "<forced>":
             out.append("|")
+        elif is_empty(event):
+            out.append("o")
         else:
             code = CODES.get(event["name"], "?")
             out.append(code.lower() if event["ok"] is False else code)
@@ -207,7 +222,8 @@ def analyze(run: dict, tolerance: float) -> dict:
     records = run["records"]
     out: dict = {"n": len(records), "modes": {}}
     for key, _, _ in MODES:
-        stops, tools, failed, errors = Counter(), Counter(), Counter(), Counter()
+        stops, tools, failed, errors, empty = (Counter(), Counter(), Counter(), Counter(),
+                                               Counter())
         guided = total = blind = repeats = 0
         tokens: dict = defaultdict(float)
         sequences = {}
@@ -224,11 +240,12 @@ def analyze(run: dict, tolerance: float) -> dict:
                 if event["name"].startswith("<"):
                     continue
                 tools[event["name"]] += 1
+                empty[event["name"]] += is_empty(event)
                 if event["ok"] is False:
                     failed[event["name"]] += 1
-                    if event["name"] in SVT_TOOLS:
-                        message = str((event["result"] or {}).get("error", ""))
-                        errors[message.split(";")[0][:110]] += 1
+                    result = event["result"] if isinstance(event["result"], dict) else {}
+                    message = str(result.get("error", ""))
+                    errors[f"{event['name']}: {message.split(';')[0][:100]}"] += 1
             g, t, b = guided_inspections(events, tolerance)
             guided, total, blind = guided + g, total + t, blind + b
             repeats += repeated_calls(events)
@@ -237,7 +254,7 @@ def analyze(run: dict, tolerance: float) -> dict:
         n = max(len(records), 1)
         out["modes"][key] = {
             "accuracy": sum(bool((r.get(key) or {}).get("correct")) for r in records) / n,
-            "stops": stops, "tools": tools, "failed": failed, "errors": errors,
+            "stops": stops, "tools": tools, "failed": failed, "errors": errors, "empty": empty,
             "guided": guided, "inspections": total, "blind": blind, "repeats": repeats,
             "tokens": {name: value / n for name, value in tokens.items()},
             "images": sum((r.get(key) or {}).get("images_sent", 0) for r in records) / n,
@@ -302,11 +319,14 @@ def report(run: dict, result: dict, show_questions: bool) -> str:
     lines.append(f"{'per question (mean)':<29}{'SVT':<34}video")
     for label, value in rows:
         lines.append(f"  {label:<27}{value(svt):<34}{value(video)}")
-    lines.append("SVT agent tools " + ", ".join(
-        f"{name} {count}" + (f" ({svt['failed'][name]} failed)" if svt["failed"][name] else "")
-        for name, count in svt["tools"].most_common()))
-    for message, count in svt["errors"].most_common(5):
-        lines.append(f"  {count:3d}x {message}")
+    for label, mode in (("SVT agent", svt), ("video", video)):
+        lines.append(f"{label + ' tools':<16}" + ", ".join(
+            f"{name} {count}" + "".join(
+                f" ({mode[kind][name]} {kind})" for kind in ("failed", "empty")
+                if mode[kind][name])
+            for name, count in mode["tools"].most_common()))
+        for message, count in mode["errors"].most_common(5):
+            lines.append(f"  {count:3d}x {message}")
     lines.append(
         f"guided looks    {_pct(svt['guided'], svt['inspections'])} of the SVT agent's visual "
         f"inspections looked at a time an earlier SVT result returned; "
@@ -328,7 +348,8 @@ def report(run: dict, result: dict, show_questions: bool) -> str:
 
 def summary_table(runs: list[tuple[dict, dict]]) -> str:
     header = ("run", "n", "SVT acc", "video acc", "p", "SVT forced+unans.",
-              "query fails", "guided", "SVT tokens", "video tokens", "SVT img", "video img")
+              "query fails/empty", "guided", "SVT tokens", "video tokens", "SVT img",
+              "video img")
     rows = [header]
     for run, result in runs:
         svt, video, p = result["modes"]["svt"], result["modes"]["video_only"], result["paired"]
@@ -337,7 +358,8 @@ def summary_table(runs: list[tuple[dict, dict]]) -> str:
             f"{svt['accuracy']:.2f}", f"{video['accuracy']:.2f}",
             f"{sign_test(p['only_svt'], p['only_video']):.2f}",
             str(svt["stops"]["forced"] + svt["stops"]["unanswered"]),
-            f"{svt['failed']['query_svt']}/{svt['tools']['query_svt']}",
+            f"{svt['failed']['query_svt']}/{svt['empty']['query_svt']} of "
+            f"{svt['tools']['query_svt']}",
             _pct(svt["guided"], svt["inspections"]).split(" ")[-1].strip("()"),
             f"{svt['tokens'].get('planner_tokens', 0) + svt['tokens'].get('visual_tokens', 0):,.0f}",
             f"{video['tokens'].get('planner_tokens', 0) + video['tokens'].get('visual_tokens', 0):,.0f}",

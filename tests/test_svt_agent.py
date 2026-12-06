@@ -87,6 +87,51 @@ def test_compact_errors_show_the_expected_shape(args, says):
     assert says in message and '"op":' in message and "e.g." in message
 
 
+@pytest.mark.parametrize("bad", [
+    # From the qwen35-4b AGQA run: signals placed where a condition belongs.
+    {"op": "distance", "a": "person", "b": "television"},
+    {"op": "distance", "signal": {"op": "distance", "a": "person.right_wrist", "b": "book"},
+     "value": 0.5},
+    {"op": "in_region", "a": "person", "region": [0, 0, 1, 1]},
+])
+def test_signal_used_as_condition_says_how_to_wrap_it(bad):
+    query = {"query": "when", "condition": {"op": "and", "args": [
+        {"op": "present", "entity": "person"}, bad]}}
+    with pytest.raises(ValueError, match=f"'{bad['op']}' is a signal, not a condition") as e:
+        dsl.parse_compact_query(query)
+    assert '{"op":"lt","value":0.1,"signal":{"op":"' + bad["op"] in str(e.value)
+
+
+def test_condition_string_with_trailing_text_is_accepted():
+    condition = {"op": "present", "entity": "door_1"}
+    query = dsl.parse_compact_query({"query": "when", "condition": json.dumps(condition) + "}"})
+    assert query == dsl.parse_compact_query({"query": "when", "condition": condition})
+
+
+def test_condition_string_that_is_not_json_says_so():
+    with pytest.raises(ValueError, match="string that is not valid JSON.*not a string"):
+        dsl.parse_compact_query({"query": "when", "condition": '{"op": "present", entity'})
+
+
+def test_unknown_class_points_to_the_video_tools(tmp_path):
+    path = tmp_path / "trackerless.svt.jsonl"
+    path.write_text(
+        json.dumps({"_meta": {"fps": 1, "width": 20, "height": 20, "n_frames": 1}})
+        + "\n" + json.dumps({"frame": 0, "cls": "person", "box": [0, 0, 10, 10]}) + "\n"
+    )
+    with pytest.raises(KeyError, match="no 'television' in this video.*video tools"):
+        Executor(SVT.load(path)).run({"query": "when", "condition": {
+            "op": "present", "a": {"entity": "television"}}})
+
+
+def test_class_prompt_states_distance_units_and_omits_speed():
+    from svt_agent.prompts import planner_system
+
+    prompt = planner_system("fewshot", svt_mode="class")
+    assert "distance is in pixels" in prompt and '"normalize":"person_height"' in prompt
+    assert "speed" not in prompt
+
+
 def test_compact_condition_sent_as_json_string_is_accepted(svt):
     condition = {"op": "lt", "value": 0.1, "signal": {
         "op": "distance", "a": "person_1.right_wrist", "b": "door_1"}}

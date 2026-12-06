@@ -688,8 +688,9 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
 
     config = {
         # v2: the planner is told its step budget and gets a final submit_answer turn
-        # when it runs out. Bumped so results from v1 are never resumed into v2.
-        "answer_protocol": "training_vocabulary_submit_answer_v2",
+        # when it runs out. v3: the query grammar states units and signal-vs-condition.
+        # Bumped so results from an older protocol are never resumed into a newer one.
+        "answer_protocol": "training_vocabulary_submit_answer_v3",
         "question_file": str(args.question_file.resolve()),
         "train_question_file": str(args.train_question_file.resolve()),
         "answer_vocab_file": str(args.answer_vocab_file.resolve()),

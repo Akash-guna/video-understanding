@@ -4,7 +4,7 @@ from __future__ import annotations
 
 def _query_grammar(person: str, near: str, overlap: str, shown: str, tracked: bool) -> str:
     speed = f'\n  {{"op":"speed","a":"{person}.right_wrist"}}' if tracked else ""
-    note = '\nEvery signal and condition is a JSON object with an "op" key.' if tracked else ""
+    signals = "distance, iou, speed and in_region" if tracked else "distance, iou and in_region"
     return f'''\
 Signals:
   {{"op":"distance","a":"{person}.right_wrist","b":"{near}"}}
@@ -17,7 +17,11 @@ Conditions:
 Queries:
   {{"query":"when"|"count"|"first","condition":COND}}
   {{"query":"argmin"|"argmax","signal":SIGNAL}}
-Optional overrides: "window", "min_duration", "merge_gap".{note}'''
+Optional overrides: "window", "min_duration", "merge_gap".
+distance is in pixels. Add "normalize":"person_height" to a distance signal for
+scale-free values, where below 0.1 is roughly touching. iou and in_region are 0 to 1.
+{signals} are signals: inside a condition, wrap them in lt or gt.
+Every signal and condition is a JSON object with an "op" key, never a string.'''
 
 
 CLASS_SVT = '''\

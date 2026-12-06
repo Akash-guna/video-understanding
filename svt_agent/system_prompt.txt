@@ -23,6 +23,10 @@ Queries:
   {"query":"when"|"count"|"first","condition":COND}
   {"query":"argmin"|"argmax","signal":SIGNAL}
 Optional overrides: "window", "min_duration", "merge_gap".
+distance is in pixels. Add "normalize":"person_height" to a distance signal for
+scale-free values, where below 0.1 is roughly touching. iou and in_region are 0 to 1.
+distance, iou and in_region are signals: inside a condition, wrap them in lt or gt.
+Every signal and condition is a JSON object with an "op" key, never a string.
 
 
 You may inspect the video. get_video_info returns duration, fps and size.

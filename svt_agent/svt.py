@@ -89,8 +89,12 @@ class SVT:
     def entity(self, entity: str) -> Track | ClassDetections:
         collection = self.classes if self.mode == "class" else self.tracks
         if entity not in collection:
-            noun = "class" if self.mode == "class" else "tracked entity"
-            raise KeyError(f"unknown {noun} '{entity}'. Known: {sorted(collection)}")
+            if self.mode == "class":
+                raise KeyError(
+                    f"unknown class '{entity}': the detector found no '{entity}' in this "
+                    f"video. Classes it found: {sorted(collection)}. Use one of these, or "
+                    "look for the object with the video tools.")
+            raise KeyError(f"unknown tracked entity '{entity}'. Known: {sorted(collection)}")
         return collection[entity]
 
     def boxes_for(self, entity: str) -> np.ndarray:

@@ -198,9 +198,13 @@ def _decoded(value):
 
     if isinstance(value, str) and value.lstrip().startswith("{"):
         try:
-            return json.loads(value)
-        except json.JSONDecodeError:
-            pass
+            # raw_decode tolerates trailing text, such as an extra closing brace.
+            return json.JSONDecoder().raw_decode(value.strip())[0]
+        except json.JSONDecodeError as error:
+            raise ValueError(
+                f"the object was sent as a string that is not valid JSON ({error.msg} at "
+                f"character {error.pos}); send it as a JSON object, not a string"
+            ) from error
     return value
 
 
@@ -247,6 +251,11 @@ def _compact_condition(value: dict) -> dict:
         return {"op": op, "args": [_compact_condition(item) for item in value.get("args", [])]}
     if op == "not":
         return {"op": op, "arg": _compact_condition(value.get("arg"))}
+    if op in ("distance", "iou", "speed", "in_region"):
+        raise ValueError(
+            f"'{op}' is a signal, not a condition: compare it with a threshold, e.g. "
+            f'{{"op":"lt","value":0.1,"signal":{{"op":"{op}",...}}}}; {CONDITION_HELP}'
+        )
     raise _unknown_op("condition", op, CONDITION_HELP)
 
 

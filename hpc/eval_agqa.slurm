@@ -86,12 +86,18 @@ done
 python3 - "${dirs[@]}" <<'EOF'
 import json, sys
 from pathlib import Path
-rows = [("run", "n", "SVT acc", "video acc", "SVT tokens", "video tokens", "SVT images", "video images")]
+rows = [("run", "n", "SVT acc", "video acc", "SVT tokens", "video tokens", "SVT images",
+         "video images", "SVT forced", "video forced")]
 for d in sys.argv[1:]:
     s = json.loads((Path(d) / "summary.json").read_text())
     v, o = s["svt"], s["video_only"]
+    records = [json.loads(line) for line in (Path(d) / "per_question.jsonl").open()]
+    # forced = answered only in the final turn after running out of steps
+    forced = {mode: sum(r[mode].get("stop") == "forced_answer" for r in records)
+              for mode in ("svt", "video_only")}
     rows.append((Path(d).name, s["questions_completed"], v["accuracy"], o["accuracy"],
-                 v["total_tokens"], o["total_tokens"], v["images_sent"], o["images_sent"]))
+                 v["total_tokens"], o["total_tokens"], v["images_sent"], o["images_sent"],
+                 forced["svt"], forced["video_only"]))
 widths = [max(len(str(r[i])) for r in rows) for i in range(len(rows[0]))]
 for r in rows:
     print("  ".join(str(c).ljust(w) for c, w in zip(r, widths)))

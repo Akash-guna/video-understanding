@@ -61,6 +61,10 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
             "Select the single canonical label that best answers the question. "
             "Do not finish with a plain-text answer."
         )
+    system += (
+        f"\n\nYou have at most {max_steps} replies with tool calls. Plan for this and "
+        "answer before they run out; if they do, you must answer at once with what you have."
+    )
     if not allow_crops:
         system += (
             "\n\nCropping is disabled for this run. All visual tools use full frames; "
@@ -150,12 +154,55 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
             msgs.append({"role": "tool", "tool_call_id": tc.id, "content": json.dumps(out)})
         if submitted:
             break
+    if answer is None and stop in ("max_steps", "missing_submit_answer"):
+        answer, raw_answer, stop = _final_answer(planner, cost, msgs, answer_choices,
+                                                 raw_answer, stop, keep_reasoning)
     return AgentResult(
         question=question, answer=answer, steps=step, stop_reason=stop,
         queries=tb.queries, verifications=tb.verifications,
         video_inspections=tb.video_inspections, cost=cost.to_json(), messages=msgs,
         raw_answer=raw_answer, examples_used=len(shown),
     )
+
+
+def _final_answer(planner, cost: CostLog, msgs: list[dict], answer_choices: list[str] | None,
+                  raw_answer: str | None, stop: str,
+                  keep_reasoning: bool = True) -> tuple[str | None, str | None, str]:
+    """Give a run that used up its steps one last turn to answer with what it has.
+
+    Without this, a run that is still gathering evidence at the step limit scores as
+    unanswered even when it had found the answer. The stop reason "forced_answer" keeps
+    these runs separable from ones that answered on their own.
+    """
+
+    if answer_choices:
+        tools = [_submit_answer_spec(answer_choices)]
+        ask = ("You have no steps left. Call submit_answer now with the allowed label best "
+               "supported by the evidence so far. Make no other tool call.")
+    else:
+        tools = None
+        ask = ("You have no steps left. Reply now with a short plain-text answer based on the "
+               "evidence so far, and no tool call.")
+    msgs.append({"role": "user", "content": ask})
+    reply = planner.chat(msgs, tools)
+    cost.add("planner", getattr(planner, "model", "?"), reply)
+    msgs.append(reply.as_message(keep_reasoning))
+    if not answer_choices:
+        text = (reply.content or "").strip()
+        return (text or None), (text or raw_answer), ("forced_answer" if text else stop)
+    for tc in reply.tool_calls:
+        if tc.name != "submit_answer":
+            continue
+        raw, answer, error = _parse_submitted_answer(tc.arguments, answer_choices)
+        msgs.append({"role": "tool", "tool_call_id": tc.id,
+                     "content": json.dumps({"error": error} if error else
+                                           {"accepted": True, "answer": answer})})
+        if error:
+            cost.tool_errors.append({"kind": "invalid_answer", "tool": tc.name,
+                                     "arguments": tc.arguments, "error": error})
+            return None, raw or raw_answer, stop
+        return answer, raw, "forced_answer"
+    return None, (reply.content or "").strip() or raw_answer, stop
 
 
 def _submit_answer_spec(answer_choices: list[str]) -> dict:

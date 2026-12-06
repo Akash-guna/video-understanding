@@ -278,12 +278,68 @@ def test_submit_answer_is_terminal_and_canonical(svt):
 
 def test_plain_text_answer_is_rejected_when_choices_are_required(svt):
     result = run_agent(
-        "What did they take?", svt, ScriptedChat([Reply("The person took a bag.")]),
+        "What did they take?", svt, ScriptedChat([
+            Reply("The person took a bag."), Reply("Still a bag."),  # ignores the final turn
+        ]),
         verify=False, answer_choices=["bag", "shoe"], max_steps=1,
     )
     assert result.answer is None
-    assert result.raw_answer == "The person took a bag."
+    assert result.raw_answer == "Still a bag."
     assert result.stop_reason == "missing_submit_answer"
+
+
+def _query_forever(answer_reply):
+    """A planner that keeps querying until only submit_answer is offered."""
+
+    offered = []
+
+    def planner(messages, tools):
+        names = [t["function"]["name"] for t in tools or []]
+        offered.append(names)
+        if names and names != ["submit_answer"] or (not names and len(offered) < 3):
+            return Reply(None, [ToolCall(f"q{len(offered)}", "list_entities", "{}")])
+        return answer_reply
+    return planner, offered
+
+
+def test_runs_out_of_steps_get_a_final_submit_turn(svt):
+    planner, offered = _query_forever(Reply(None, [ToolCall(
+        "final", "submit_answer", json.dumps({"answer": "shoe"}))]))
+    result = run_agent("What did they take?", svt, ScriptedChat(planner), verify=False,
+                       answer_choices=["bag", "shoe"], max_steps=3)
+    assert offered[-1] == ["submit_answer"] and len(offered) == 4
+    assert result.answer == "shoe" and result.stop_reason == "forced_answer"
+    assert result.steps == 3
+    assert "at most 3 replies with tool calls" in result.messages[0]["content"]
+    assert "no steps left" in result.messages[-3]["content"]
+
+
+def test_final_turn_without_a_valid_label_stays_unanswered(svt):
+    planner, _ = _query_forever(Reply(None, [ToolCall(
+        "final", "submit_answer", json.dumps({"answer": "lamp"}))]))
+    result = run_agent("q", svt, ScriptedChat(planner), verify=False,
+                       answer_choices=["bag", "shoe"], max_steps=2)
+    assert result.answer is None and result.stop_reason == "max_steps"
+    assert result.cost["tool_errors"][-1]["kind"] == "invalid_answer"
+
+
+def test_free_text_runs_get_a_final_plain_answer(svt):
+    planner, offered = _query_forever(Reply("a ball"))
+    result = run_agent("q", svt, ScriptedChat(planner), verify=False, max_steps=2)
+    assert offered[-1] == [] and result.answer == "a ball"
+    assert result.stop_reason == "forced_answer"
+
+
+def test_answering_within_budget_has_no_extra_turn(svt):
+    calls = []
+
+    def planner(messages, tools):
+        calls.append(1)
+        return Reply(None, [ToolCall("a", "submit_answer", json.dumps({"answer": "bag"}))])
+
+    result = run_agent("q", svt, ScriptedChat(planner), verify=False,
+                       answer_choices=["bag", "shoe"], max_steps=3)
+    assert len(calls) == 1 and result.stop_reason == "answered"
 
 
 def test_plain_text_answer_gets_one_structured_retry(svt):
@@ -350,7 +406,8 @@ def test_system_prompt_can_be_overridden(svt):
         return Reply("done")
 
     run_agent("q", svt, ScriptedChat(planner), verify=False, system_prompt="custom prompt")
-    assert seen == ["custom prompt"]
+    # Runtime limits are appended to any prompt, since the model must know them.
+    assert seen[0].startswith("custom prompt\n\n") and "at most 8 replies" in seen[0]
 
 
 def test_bundled_system_prompt_matches_default_hybrid_prompt():

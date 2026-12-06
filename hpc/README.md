@@ -281,6 +281,18 @@ MAX_VIDEOS=100 VARIANTS="base examples examples-chat" sbatch hpc/eval_agqa.slurm
 MODEL_KEY=qwen35-9b THINKING=low sbatch hpc/eval_agqa.slurm
 ```
 
+To see why a run scored as it did, analyze its folders. This needs only `python3`, so it
+runs on the login node:
+
+```bash
+python3 svt_agent/analyze_agqa.py results/agqa/*/*/              # one report per run + summary
+python3 svt_agent/analyze_agqa.py results/agqa/*/*/ --questions  # + each question's tool calls
+```
+
+The report covers paired accuracy with a sign test, accuracy by question type, how runs
+ended, planner versus inspector tokens, SVT query failures, repeated calls, and how many
+visual inspections looked at a time an SVT result had pointed to.
+
 ## Troubleshooting
 
 | Symptom | Cause | Fix |

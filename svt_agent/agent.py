@@ -84,8 +84,9 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
     if not allow_crops:
         shown = ex.without_crops(shown)
     demo: list[dict] = []
-    if shown and examples_format == "system":
-        system += "\n\n" + ex.render_system(shown, submit=bool(answer_choices))
+    if shown and examples_format in ("system", "meta"):
+        system += "\n\n" + ex.render_system(
+            shown, submit=bool(answer_choices), meta=examples_format == "meta")
     elif shown:
         system += "\n\n" + ex.CHAT_NOTE
         demo = ex.render_chat(shown, submit=bool(answer_choices))

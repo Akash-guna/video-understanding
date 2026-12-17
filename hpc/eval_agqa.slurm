@@ -13,7 +13,7 @@
 #   MAX_VIDEOS, SEED     seeded video sample (default 20, 42)
 #   QUESTIONS_PER_VIDEO  default 1
 #   THINKING             off | low | medium | xhigh (default off)
-#   VARIANTS             any of: base examples examples-chat (default "base examples")
+#   VARIANTS             any of: base examples meta examples-chat (default "base examples")
 #   EXAMPLES             example file (default svt_agent/examples.json)
 #   OUT_ROOT             default results/agqa; one subfolder per setting, so a rerun resumes
 #   EXTRA_ARGS           passed through to eval_agqa, e.g. "--max-steps 12 --verbose"
@@ -49,8 +49,8 @@ for need in data/agqa/questions/test_balanced.txt data/agqa/questions/answer_voc
 done
 for variant in $VARIANTS; do
   case "$variant" in
-    base|examples|examples-chat) ;;
-    *) echo "unknown variant '$variant' (use base, examples, examples-chat)" >&2; exit 1 ;;
+    base|examples|meta|examples-chat) ;;
+    *) echo "unknown variant '$variant' (use base, examples, meta, examples-chat)" >&2; exit 1 ;;
   esac
 done
 
@@ -65,6 +65,7 @@ for variant in $VARIANTS; do
   out="$OUT_ROOT/$setting/$variant"
   args=()
   case "$variant" in
+    meta)          args=(--examples "$EXAMPLES" --examples-format meta) ;;
     examples)      args=(--examples "$EXAMPLES" --examples-format system) ;;
     examples-chat) args=(--examples "$EXAMPLES" --examples-format chat) ;;
   esac
@@ -88,6 +89,9 @@ import json, sys
 from pathlib import Path
 rows = [("run", "n", "SVT acc", "video acc", "SVT tokens", "video tokens", "SVT images",
          "video images", "SVT forced", "video forced")]
+table = ["| Variant | Mode | Questions | Accuracy | Mean tokens | Mean images | Forced answers |",
+         "|---|---|---:|---:|---:|---:|---:|"]
+ids = None
 for d in sys.argv[1:]:
     s = json.loads((Path(d) / "summary.json").read_text())
     v, o = s["svt"], s["video_only"]
@@ -95,10 +99,24 @@ for d in sys.argv[1:]:
     # forced = answered only in the final turn after running out of steps
     forced = {mode: sum(r[mode].get("stop") == "forced_answer" for r in records)
               for mode in ("svt", "video_only")}
+    current = {r["question_id"] for r in records}
+    if not current or len(current) != len(records) or (ids is not None and current != ids):
+        sys.exit("Cannot compare runs with empty, duplicate or different question IDs")
+    ids = current
+    for mode in ("svt", "video_only"):
+        m = s[mode]
+        table.append(f"| {Path(d).name} | {mode} | {len(records)} | {m['accuracy']:.1%} | "
+                     f"{m['total_tokens']:,.0f} | {m['images_sent']:.2f} | {forced[mode]} |")
     rows.append((Path(d).name, s["questions_completed"], v["accuracy"], o["accuracy"],
                  v["total_tokens"], o["total_tokens"], v["images_sent"], o["images_sent"],
                  forced["svt"], forced["video_only"]))
+report = Path(sys.argv[1]).parent / ("-".join(row[0] for row in rows[1:]) + ".md")
+report.write_text("\n".join(table) + "\n")
+print("Comparison written to", report)
 widths = [max(len(str(r[i])) for r in rows) for i in range(len(rows[0]))]
 for r in rows:
     print("  ".join(str(c).ljust(w) for c, w in zip(r, widths)))
 EOF
+
+read -ra requested <<< "$VARIANTS"
+[ "${#dirs[@]}" -eq "${#requested[@]}" ]

@@ -306,3 +306,30 @@ visual inspections looked at a time an SVT result had pointed to.
 | vLLM rejects `--language-model-only` | vLLM version too old | `TEXT_ONLY=0 sbatch hpc/smoke.slurm` (serves with image input, more memory) |
 | `tool calls not parsed` | Wrong `--tool-call-parser` for the model | Check the preset in `hpc/common.sh` against the model card |
 | `Invalid account or account/partition combination` | Wrong `--account` | Step 1, then edit the `#SBATCH --account` lines |
+
+### Compare planner examples on AGQA
+
+Run from the repository root after preparing AGQA and the Qwen3.5-4B weights.
+
+```bash
+mkdir -p logs
+MODEL_KEY=qwen35-4b MAX_VIDEOS=100 QUESTIONS_PER_VIDEO=1 SEED=42 THINKING=off \
+  VARIANTS="base examples meta" OUT_ROOT=results/agqa_meta \
+  EXTRA_ARGS="--max-steps 10 --max-images-sent 15" \
+  sbatch --time=06:00:00 hpc/eval_agqa.slurm
+```
+
+| Variant | Bundled planner prompt | Additional worked examples | Strategy guidance |
+|---|---|---|---|
+| base | fewshot | None | Default |
+| examples | fewshot | Tool-compatible system transcripts | Default |
+| meta | fewshot | Same transcripts as examples | Strategy notes and three examples of adapting a plan |
+
+Compare meta with examples to measure the effect of the added guidance.
+All three variants run in both SVT-assisted and video-only modes. The scripts
+use question IDs to check that the runs cover the same questions. Read the
+six-row table with the following command.
+
+```bash
+cat results/agqa_meta/qwen35-4b_v100x1_s42_think-off/base-examples-meta.md
+```

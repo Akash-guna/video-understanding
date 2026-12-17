@@ -1,9 +1,10 @@
 """In-context examples for the planner: worked tool-use trajectories.
 
 An example is a question, the tool calls that answer it with their results, and the final
-answer. Examples are stored as JSON (see ``examples.json``) and rendered in one of two ways:
+answer. Examples are stored as JSON (see ``examples.json``) and rendered in one of three ways:
 
   system : text transcripts appended to the system prompt
+  meta   : system transcripts with strategy selection and recovery examples
   chat   : earlier conversation turns with real tool calls and tool results
 
 Examples are hand-written on made-up videos. Never build them from evaluation videos.
@@ -19,7 +20,16 @@ from pathlib import Path
 from . import dsl
 
 DEFAULT_EXAMPLES = Path(__file__).with_name("examples.json")
-FORMATS = ("system", "chat")
+FORMATS = ("system", "chat", "meta")
+META_GUIDE = """Choose a strategy by the evidence the question requires. Examples of adapting a plan:
+- "What did they carry after standing up?" Locate standing first, then inspect the
+following frames for the carried object. If already standing, look earlier for the transition.
+- "Which activity lasted longer?" Estimate both start and end times. If the duration
+ranges overlap, spend the next frames on the most uncertain boundary.
+- "Did they lift a lamp but leave the vase untouched?" Check both conditions separately.
+A gap in the view of the vase leaves the second condition unresolved.
+Stop once the required facts are supported. If evidence is missing, target that gap
+instead of repeating the same call."""
 KNOWN_TOOLS = {"list_entities", "query_svt", "relate", "verify",
                "get_video_info", "inspect_frames", "inspect_interval"}
 
@@ -47,7 +57,7 @@ class Example:
     question: str
     steps: list[Step]
     answer: str
-    note: str | None = None  # why this strategy fits; documentation only
+    note: str | None = None  # strategy shown in meta format
     tools: set[str] = field(init=False)
 
     def __post_init__(self):
@@ -137,14 +147,18 @@ def without_crops(examples: list[Example]) -> list[Example]:
     return out
 
 
-def render_system(examples: list[Example], submit: bool = False) -> str:
+def render_system(examples: list[Example], submit: bool = False, *, meta: bool = False) -> str:
     """Text transcripts to append to the system prompt."""
 
     if not examples:
         return ""
     blocks = [SYSTEM_HEADER]
+    if meta:
+        blocks.append(META_GUIDE)
     for number, example in enumerate(examples, 1):
         lines = [f"Example {number}", f"Q: {example.question}"]
+        if meta and example.note:
+            lines.append(f"Strategy — {example.note}")
         for step in example.steps:
             if step.note:
                 lines.append(f"# {step.note}")

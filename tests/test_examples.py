@@ -148,3 +148,20 @@ def test_no_crops_run_strips_crop_arguments(class_svt):
 
 def test_examples_file_is_the_default_path():
     assert DEFAULT_EXAMPLES.name == "examples.json" and DEFAULT_EXAMPLES.exists()
+
+
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_meta_keeps_same_demos_and_adds_strategy(class_svt, hybrid):
+    prompts = {}
+    for fmt in ("system", "meta"):
+        seen = []
+        run_agent("Which object?", class_svt if hybrid else None, _answer_immediately(seen),
+                  verifier=_vision(), frames=FakeVideo(), examples=load_examples(),
+                  examples_format=fmt, allow_crops=False)
+        prompts[fmt] = seen[0][0]["content"]
+    assert "Strategy —" not in prompts["system"]
+    assert "Strategy —" in prompts["meta"]
+    assert "most uncertain boundary" in prompts["meta"]
+    for example in load_examples():
+        assert (example.question in prompts["meta"]) == (example.question in prompts["system"])
+    assert ("query_svt" in prompts["meta"]) == hybrid

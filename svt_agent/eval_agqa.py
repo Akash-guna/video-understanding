@@ -650,7 +650,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--examples", type=Path, default=None,
                         help="in-context example file; each mode sees only examples whose "
                              "tools it has")
-    parser.add_argument("--examples-format", choices=["system", "chat"], default="system")
+    parser.add_argument("--examples-format", choices=["system", "chat", "meta"], default="system")
     parser.add_argument("--max-examples", type=int, default=None)
     parser.add_argument(
         "--max-images-sent", type=int, default=15,

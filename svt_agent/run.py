@@ -86,7 +86,7 @@ def main(argv=None):
         "--examples", default=None, metavar="PATH",
         help="in-context example file (e.g. svt_agent/examples.json); omitted means none",
     )
-    ap.add_argument("--examples-format", choices=["system", "chat"], default="system",
+    ap.add_argument("--examples-format", choices=["system", "chat", "meta"], default="system",
                     help="render examples into the system prompt or as earlier chat turns")
     ap.add_argument("--max-examples", type=int, default=None,
                     help="show at most this many usable examples (default: all)")

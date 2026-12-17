@@ -5,6 +5,7 @@ Standard library only, so it runs with any python3, e.g. on a cluster login node
 
   python3 svt_agent/analyze_agqa.py results/agqa_v3/*/*/
   python3 svt_agent/analyze_agqa.py results/agqa_v3/*/*/ --questions   # + every question
+  python3 svt_agent/analyze_agqa.py results/agqa_v3/*/*/ --show ZAN58-1936  # one question's calls
 
 For each run it reports:
   - accuracy of both modes, paired (which questions only one mode got right) with an exact
@@ -16,7 +17,8 @@ For each run it reports:
   - how many visual inspections were guided by an SVT result, i.e. looked at a time the
     SVT had returned before. This is the method's premise: geometry narrows where to look;
   - repeated identical tool calls.
-With --questions it also prints each question's tool sequence in both modes.
+With --questions it also prints each question's tool sequence in both modes. With --show QID
+it prints instead that question's tool calls in both modes, each with its arguments and result.
 """
 from __future__ import annotations
 
@@ -35,6 +37,7 @@ SVT_TOOLS = ("list_entities", "query_svt", "relate")
 VISUAL_TOOLS = ("inspect_frames", "inspect_interval", "verify")
 STOPS = {"answered": "answered", "forced_answer": "forced", "max_steps": "unanswered",
          "missing_submit_answer": "no label", "unparsed_tool_call": "unparsed", None: "error"}
+SHOW_CHARS = 220  # --show cuts each argument and result to this many characters
 LEGEND = ("L list_entities  Q query_svt  R relate  G get_video_info  F inspect_frames  "
           "I inspect_interval  V verify  S submit_answer  T plain text  "
           "| out of steps (forced turn follows); lowercase = the call failed; "
@@ -82,7 +85,7 @@ def tool_events(trace: dict) -> list[dict]:
                 events.append(event)
             if not calls and (message.get("content") or "").strip():
                 events.append({"name": "<text>", "args": None, "raw_args": "", "ok": True,
-                               "result": None})
+                               "result": None, "text": message["content"].strip()})
         elif role == "tool":
             event = by_id.get(message.get("tool_call_id"))
             if event is not None:
@@ -280,6 +283,12 @@ def analyze(run: dict, tolerance: float) -> dict:
 
 
 # ---------------------------------------------------------------- report
+def _label(run: dict) -> str:
+    """The run folder with its results folder, e.g. agqa_v4/<setting>/base."""
+
+    return str(Path(*run["dir"].parts[-3:]))
+
+
 def _pct(part: int, whole: int) -> str:
     return f"{part}/{whole} ({100 * part / whole:.0f}%)" if whole else "0/0"
 
@@ -293,7 +302,7 @@ def report(run: dict, result: dict, show_questions: bool) -> str:
     svt, video = result["modes"]["svt"], result["modes"]["video_only"]
     examples = Path(config["examples"]).name if config.get("examples") else "none"
     lines = [
-        f"== {Path(*run['dir'].parts[-2:])}   {n} questions, examples: {examples}, "
+        f"== {_label(run)}   {n} questions, examples: {examples}, "
         f"max_steps {config.get('max_steps', '?')}, {config.get('answer_protocol', '?')}",
         f"accuracy        SVT {svt['accuracy']:.2f}   video {video['accuracy']:.2f}",
     ]
@@ -316,9 +325,10 @@ def report(run: dict, result: dict, show_questions: bool) -> str:
         ("images", lambda m: f"{m['images']:.1f}"),
         ("repeated identical calls", lambda m: str(m["repeats"])),
     ]
-    lines.append(f"{'per question (mean)':<29}{'SVT':<34}video")
+    width = max([34] + [len(value(svt)) + 3 for _, value in rows])
+    lines.append(f"{'per question (mean)':<29}{'SVT':<{width}}video")
     for label, value in rows:
-        lines.append(f"  {label:<27}{value(svt):<34}{value(video)}")
+        lines.append(f"  {label:<27}{value(svt):<{width}}{value(video)}")
     for label, mode in (("SVT agent", svt), ("video", video)):
         lines.append(f"{label + ' tools':<16}" + ", ".join(
             f"{name} {count}" + "".join(
@@ -354,7 +364,7 @@ def summary_table(runs: list[tuple[dict, dict]]) -> str:
     for run, result in runs:
         svt, video, p = result["modes"]["svt"], result["modes"]["video_only"], result["paired"]
         rows.append((
-            str(Path(*run["dir"].parts[-2:])), str(result["n"]),
+            _label(run), str(result["n"]),
             f"{svt['accuracy']:.2f}", f"{video['accuracy']:.2f}",
             f"{sign_test(p['only_svt'], p['only_video']):.2f}",
             str(svt["stops"]["forced"] + svt["stops"]["unanswered"]),
@@ -369,12 +379,52 @@ def summary_table(runs: list[tuple[dict, dict]]) -> str:
     return "\n".join("  ".join(cell.ljust(w) for cell, w in zip(row, widths)) for row in rows)
 
 
+def _brief(value) -> str:
+    text = value if isinstance(value, str) else json.dumps(value, separators=(",", ":"))
+    return text if len(text) <= SHOW_CHARS else text[:SHOW_CHARS - 3] + "..."
+
+
+def show_question(run: dict, qid: str) -> str | None:
+    """One question's tool calls in both modes, with arguments and results; None if absent."""
+
+    record = next((r for r in run["records"] if r["question_id"] == qid), None)
+    if record is None:
+        return None
+    lines = [f"== {_label(run)}  {qid}  {record.get('question', '')}  "
+             f"gold: {record.get('gold_answer')}"]
+    for key, _, label in MODES:
+        metrics = record.get(key) or {}
+        mark = "right" if metrics.get("correct") else "wrong"
+        lines.append(f"  {label}  -> {metrics.get('predicted_answer')}  ({mark}), "
+                     f"ended {STOPS.get(metrics.get('stop'), metrics.get('stop'))}")
+        trace = run["traces"].get((qid, key))
+        if trace is None:
+            lines.append("    (no trace)")
+            continue
+        step = 0
+        for event in tool_events(trace):
+            if event["name"] == "<forced>":
+                lines.append("    -- out of steps: only submit_answer offered --")
+                continue
+            step += 1
+            if event["name"] == "<text>":
+                lines.append(f"  {step:4d} T  {_brief(event.get('text', ''))}")
+                continue
+            lines.append(f"  {step:4d} {sequence([event])}  {event['name']} "
+                         f"{_brief(event['raw_args'])}")
+            lines.append(f"         -> {_brief(event['result'])}")
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("runs", nargs="+", type=Path, help="run folders (with per_question.jsonl)")
     parser.add_argument("--questions", action="store_true",
                         help="also print every question's tool sequence in both modes")
+    parser.add_argument("--show", action="append", default=[], metavar="QID",
+                        help="print this question's tool calls with arguments and results, "
+                             "instead of the report (repeatable)")
     parser.add_argument("--tolerance", type=float, default=1.0,
                         help="seconds around an SVT time that still count as guided (default 1)")
     args = parser.parse_args(argv)
@@ -384,10 +434,15 @@ def main(argv: list[str] | None = None) -> int:
         if run is None:
             print(f"skip {run_dir}: no per_question.jsonl")
             continue
+        if args.show:
+            shown = [text for text in (show_question(run, qid) for qid in args.show) if text]
+            analyzed.append((run, None))
+            print("\n\n".join(shown) + "\n" if shown else f"{_label(run)}: none of {args.show}")
+            continue
         result = analyze(run, args.tolerance)
         analyzed.append((run, result))
         print(report(run, result, args.questions) + "\n")
-    if len(analyzed) > 1:
+    if len(analyzed) > 1 and not args.show:
         print(summary_table(analyzed))
     return 0 if analyzed else 1
 

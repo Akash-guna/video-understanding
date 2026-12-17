@@ -237,3 +237,46 @@ def test_video_arguments_that_are_real_mistakes_are_still_refused():
         "inspect_interval", json.dumps({"range": [40, 50], "ask": "?"}))["error"]
     assert "range must be" in box.call(
         "inspect_interval", json.dumps({"range": "all", "ask": "?"}))["error"]
+
+
+def test_refinement_fills_gaps_in_order_with_remaining_budget():
+    vision = ScriptedChat([Reply("unclear"), Reply("picked up")])
+    box = ToolBox(None, CostLog(), frames=FakeVideo(), verifier=vision, max_images_sent=5)
+    scan = box.inspect_interval([0, 8], "Locate action", n=3)
+    assert scan["sampled_at"] == [0, 4, 8]
+    followup = box.call("inspect_interval", json.dumps({
+        "range": [0, 8], "ask": "What happened?", "refine": True, "n": 4,
+    }))
+    assert followup["sampled_at"] == [2, 6]
+    assert followup["truncated_to_budget"]
+    assert followup["image_budget"]["remaining"] == 0
+
+
+def test_refinement_tracks_exact_frames_and_distinct_views():
+    vision = ScriptedChat([Reply("start"), Reply("middle"), Reply("detail")])
+    box = ToolBox(None, CostLog(), frames=FakeVideo(), verifier=vision)
+    box.inspect_frames([0, 1], "Locate")
+    assert box.inspect_interval([0, 1], "Action", refine=True)["sampled_at"] == [0.5]
+    done = box.inspect_interval([0, 1], "Again", refine=True)
+    assert done["sampled_at"] == []
+    assert done["image_budget"]["used"] == 3
+    detail = box.inspect_interval([0, 1], "Detail", refine=True,
+                                  crop={"box": [0, 0, 32, 24], "normalized": False})
+    assert detail["sampled_at"] == [0, 0.5, 1]
+
+
+def test_uniform_baseline_restores_original_planner_interface():
+    def planner(msgs, tools):
+        assert "refine=true" not in msgs[0]["content"]
+        interval = next(t["function"] for t in tools if t["function"]["name"] == "inspect_interval")
+        assert "refine" not in interval["parameters"]["properties"]
+        if msgs[-1]["role"] == "tool":
+            assert "sampled_at" not in json.loads(msgs[-1]["content"])
+            return Reply("done")
+        return Reply(None, [ToolCall("i", "inspect_interval", json.dumps({
+            "range": [1, 5], "n": 1, "ask": "What happens?"
+        }))])
+
+    result = run_agent("What happens?", None, ScriptedChat(planner), frames=FakeVideo(),
+                       verifier=ScriptedChat([Reply("event")]), adaptive_sampling=False)
+    assert result.video_inspections[0]["sampled_at"] == [1.0]

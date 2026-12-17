@@ -97,7 +97,33 @@ def test_report_and_summary_render(run_dir, capsys):
     text = capsys.readouterr().out
     assert "guided looks    2/4 (50%)" in text
     assert "LqQFFQ|S" in text and "-> door  (right)" in text
-    assert text.count("setting/base") >= 3  # two reports and the summary table
+    label = f"{run_dir.parent.parent.name}/setting/base"  # results folder included
+    assert text.count(label) >= 3  # two reports and the summary table
+
+
+def test_long_values_keep_their_columns(run_dir):
+    run = az.load_run(run_dir)
+    result = az.analyze(run, tolerance=1.0)
+    result["modes"]["svt"]["stops"] = az.Counter(
+        {"forced": 10, "answered": 9, "unanswered": 1, "no label": 2})
+    text = az.report(run, result, show_questions=False)
+    row = next(line for line in text.splitlines() if line.strip().startswith("ended"))
+    assert row.endswith("unanswered 1   answered 2")  # video column after a gap
+
+
+def test_show_prints_one_questions_calls(run_dir, capsys):
+    assert az.main([str(run_dir), "--show", "q1"]) == 0
+    text = capsys.readouterr().out
+    assert "q1  What did the person touch?  gold: door" in text
+    assert "SVT  -> door  (right), ended forced" in text
+    assert "2 q  query_svt " in text and "'distance' is a signal" in text  # failed call + error
+    assert '3 Q  query_svt {"query": "count"' in text  # arguments
+    assert '-> {"id":"r1","more":false,"at":[[9.0,10.0],[12.0,13.0],[15.0,16.5]]' in text
+    assert "-- out of steps: only submit_answer offered --" in text
+    assert "video  -> door  (right), ended answered" in text and "get_video_info" in text
+    assert "guided looks" not in text and "SVT acc" not in text  # no report or table
+    assert az.main([str(run_dir), "--show", "nope"]) == 0
+    assert "none of ['nope']" in capsys.readouterr().out
 
 
 def test_chat_format_examples_are_not_counted(run_dir):

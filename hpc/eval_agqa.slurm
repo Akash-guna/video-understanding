@@ -13,7 +13,7 @@
 #   MAX_VIDEOS, SEED     seeded video sample (default 20, 42)
 #   QUESTIONS_PER_VIDEO  default 1
 #   THINKING             off | low | medium | xhigh (default off)
-#   VARIANTS             any of: base examples examples-chat (default "base examples")
+#   VARIANTS             any of: uniform adaptive base examples examples-chat (default "base examples")
 #   EXAMPLES             example file (default svt_agent/examples.json)
 #   OUT_ROOT             default results/agqa; one subfolder per setting, so a rerun resumes
 #   EXTRA_ARGS           passed through to eval_agqa, e.g. "--max-steps 12 --verbose"
@@ -41,6 +41,7 @@ VARIANTS="${VARIANTS:-base examples}"
 EXAMPLES="${EXAMPLES:-svt_agent/examples.json}"
 OUT_ROOT="${OUT_ROOT:-results/agqa}"
 EXTRA_ARGS="${EXTRA_ARGS:-}"
+if [[ ${SAMPLING_SMOKE:-0} == 1 ]]; then OUT_ROOT="$OUT_ROOT/smoke_$SLURM_JOB_ID"; fi
 export TEXT_ONLY=0   # the video-only baseline sends frames
 
 for need in data/agqa/questions/test_balanced.txt data/agqa/questions/answer_vocabulary.json \
@@ -49,8 +50,8 @@ for need in data/agqa/questions/test_balanced.txt data/agqa/questions/answer_voc
 done
 for variant in $VARIANTS; do
   case "$variant" in
-    base|examples|examples-chat) ;;
-    *) echo "unknown variant '$variant' (use base, examples, examples-chat)" >&2; exit 1 ;;
+    uniform|adaptive|base|examples|examples-chat) ;;
+    *) echo "unknown variant '$variant' (use uniform, adaptive, base, examples, examples-chat)" >&2; exit 1 ;;
   esac
 done
 
@@ -65,6 +66,7 @@ for variant in $VARIANTS; do
   out="$OUT_ROOT/$setting/$variant"
   args=()
   case "$variant" in
+    uniform)       args=(--uniform-sampling) ;;
     examples)      args=(--examples "$EXAMPLES" --examples-format system) ;;
     examples-chat) args=(--examples "$EXAMPLES" --examples-format chat) ;;
   esac
@@ -84,7 +86,7 @@ done
 # Side-by-side summary of the finished runs.
 [ ${#dirs[@]} -gt 0 ] || exit 1
 python3 - "${dirs[@]}" <<'EOF'
-import json, sys
+import json, os, sys
 from pathlib import Path
 rows = [("run", "n", "SVT acc", "video acc", "SVT tokens", "video tokens", "SVT images",
          "video images", "SVT forced", "video forced")]
@@ -92,6 +94,15 @@ for d in sys.argv[1:]:
     s = json.loads((Path(d) / "summary.json").read_text())
     v, o = s["svt"], s["video_only"]
     records = [json.loads(line) for line in (Path(d) / "per_question.jsonl").open()]
+    if os.environ.get("SAMPLING_SMOKE") == "1":
+        if not records:
+            sys.exit(f"No smoke records in {d}")
+        for mode in ("svt", "video_only"):
+            for r in records:
+                if r[mode].get("error"):
+                    sys.exit(f"{d} {mode}: {r[mode]['error']}")
+            if not any(r[mode].get("answer") for r in records):
+                sys.exit(f"No answers in {d} {mode}")
     # forced = answered only in the final turn after running out of steps
     forced = {mode: sum(r[mode].get("stop") == "forced_answer" for r in records)
               for mode in ("svt", "video_only")}
@@ -102,3 +113,7 @@ widths = [max(len(str(r[i])) for r in rows) for i in range(len(rows[0]))]
 for r in rows:
     print("  ".join(str(c).ljust(w) for c, w in zip(r, widths)))
 EOF
+
+# Preserve partial summaries but signal incomplete comparisons to Slurm.
+read -ra requested <<< "$VARIANTS"
+[ "${#dirs[@]}" -eq "${#requested[@]}" ]

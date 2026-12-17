@@ -24,7 +24,8 @@ class ToolBox:
     def __init__(self, svt: SVT | None, cost: CostLog, frames: FrameSource | None = None,
                  verifier=None, frames_per_clip: int = 4, crop_side: int = 448,
                  enable_verify: bool = True, enable_crops: bool = True,
-                 max_images_sent: int | None = 15):
+                 max_images_sent: int | None = 15, adaptive_sampling: bool = True):
+        self.adaptive_sampling = adaptive_sampling
         self.svt = svt
         self.ex = Executor(svt) if svt is not None else None
         self.cost = cost
@@ -40,6 +41,7 @@ class ToolBox:
         self.results: dict[str, Result] = {}
         self.queries: list[dict] = []        # every query_svt call: args, ok, result
         self.verifications: list[dict] = []
+        self._sampled: dict[str, set[int]] = {}
         self.video_inspections: list[dict] = []
 
     # ---------- specs ----------
@@ -130,8 +132,13 @@ class ToolBox:
                 "range": {"type": "array", "items": {"type": "number"},
                           "minItems": 2, "maxItems": 2},
                 "n": {"type": "integer", "minimum": 1, "maximum": 8},
+                "refine": {"type": "boolean", "description":
+                           "Fill the largest gaps between previous samples in this range "
+                           "for the same crop. Use after a coarse scan."},
                 "ask": {"type": "string"},
             }
+            if not self.adaptive_sampling:
+                del interval_properties["refine"]
             if self.enable_crops:
                 frame_properties["crop"] = crop_schema
                 interval_properties["crop"] = crop_schema
@@ -345,12 +352,12 @@ class ToolBox:
         except (TypeError, ValueError, IndexError) as e:
             return self._fail("execution", "inspect_frames", {"at": at}, str(e))
         return self._noted(self._inspect(
-            crops, ask, "inspect_frames", crop_requested=crop is not None,
+            crops, ask, "inspect_frames", crop_spec=crop,
             truncated=requested > len(clamped),
         ), notes)
 
     def inspect_interval(self, range: list[float], ask: str, n: int = 6,
-                         crop: dict | None = None, **_) -> dict:  # noqa: A002
+                         crop: dict | None = None, refine: bool = False, **_) -> dict:  # noqa: A002
         assert self.frames is not None
         info = self.frames.info()
         last = _last_time(info)
@@ -378,7 +385,24 @@ class ToolBox:
         requested = n
         if remaining is not None:
             n = min(n, remaining)
-        timestamps = np.linspace(start_s, end_s, n).tolist()
+        if not isinstance(refine, bool):
+            return self._fail("bad_args", "inspect_interval", {"refine": refine},
+                              "refine must be a boolean")
+        first, last_frame = round(start_s * info.fps), round(end_s * info.fps)
+        seen = self._sampled.get(json.dumps(crop, sort_keys=True), set())
+        if not self.adaptive_sampling:
+            timestamps = np.linspace(start_s, end_s, n).tolist()
+        elif refine and any(first <= f <= last_frame for f in seen):
+            indices = _fill_gaps(first, last_frame, seen, n)
+            if not indices:
+                return {"sampled_at": [], "image_budget": self._image_budget(),
+                        "note": "All frames in this range were already sampled for this view."}
+            timestamps = [f / info.fps for f in indices]
+        else:
+            count = min(n, last_frame - first + 1)
+            timestamps = ([round(f) / info.fps for f in np.linspace(first, last_frame, count)]
+                          if count > 1
+                          else [(start_s + end_s) / 2])
         try:
             crops = frames_at_times(self.frames, timestamps)
             crops = self._apply_crop(crops, crop)
@@ -387,7 +411,7 @@ class ToolBox:
                               "end_s": end_s}, str(e))
         return self._noted(self._inspect(crops, ask, "inspect_interval",
                                          interval_s=[round(start_s, 3), round(end_s, 3)],
-                                         crop_requested=crop is not None,
+                                         crop_spec=crop,
                                          truncated=requested > n), notes)
 
     @staticmethod
@@ -520,7 +544,7 @@ class ToolBox:
 
     def _inspect(self, crops: list[Crop], instruction: str, tool: str,
                  interval_s: list[float] | None = None,
-                 crop_requested: bool = False, truncated: bool = False) -> dict:
+                 crop_spec: dict | None = None, truncated: bool = False) -> dict:
         assert self.verifier is not None
         prepared = self._resize_samples(crops)
         times = [c.time_s for c in prepared]
@@ -538,7 +562,11 @@ class ToolBox:
                "image_budget": self._image_budget()}
         if truncated:
             out["truncated_to_budget"] = True
-        if crop_requested:
+        self._sampled.setdefault(json.dumps(crop_spec, sort_keys=True), set()).update(
+            c.frame for c in prepared)
+        if self.adaptive_sampling:
+            out["sampled_at"] = times
+        if crop_spec is not None:
             info = self.frames.info()
             out["crops"] = []
             for crop in prepared:
@@ -550,7 +578,7 @@ class ToolBox:
                     "ratio": round(area / (info.width * info.height), 4),
                 })
         self.video_inspections.append({"tool": tool, "ask": instruction,
-                                       "sampled_at": times, "range": interval_s, **out})
+                                       "range": interval_s, "sampled_at": times, **out})
         return out
 
     def _resize_samples(self, crops: list[Crop]) -> list[Crop]:
@@ -584,6 +612,21 @@ def _with_empty_note(out: dict) -> dict:
     if is_empty_result(out):
         out["note"] = EMPTY_NOTE
     return out
+
+
+def _fill_gaps(first: int, last: int, seen: set[int], n: int) -> list[int]:
+    """Bisect the longest unseen frame runs, returning samples in video order."""
+    bounds = [first - 1, *sorted(f for f in seen if first <= f <= last), last + 1]
+    chosen = []
+    for _ in range(n):
+        i = max(range(len(bounds) - 1), key=lambda j: bounds[j + 1] - bounds[j])
+        left, right = bounds[i:i + 2]
+        if right - left <= 1:
+            break
+        mid = (left + right) // 2
+        bounds.insert(i + 1, mid)
+        chosen.append(mid)
+    return sorted(chosen)
 
 
 def _last_time(info) -> float:

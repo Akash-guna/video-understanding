@@ -349,6 +349,7 @@ def run_mode(
     answer_choices: list[str],
     allow_crops: bool,
     max_images_sent: int | None,
+    adaptive_sampling: bool = True,
     examples: list[Example] | None = None,
     examples_format: str = "system",
     max_examples: int | None = None,
@@ -371,6 +372,7 @@ def run_mode(
             answer_choices=answer_choices,
             allow_crops=allow_crops,
             max_images_sent=max_images_sent,
+            adaptive_sampling=adaptive_sampling,
             examples=examples,
             examples_format=examples_format,
             max_examples=max_examples,
@@ -658,6 +660,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--frames-per-clip", type=int, default=4)
     parser.add_argument("--crop-side", type=int, default=448)
+    parser.add_argument("--uniform-sampling", action="store_true",
+                        help="restore the original uniform interval sampler and planner interface")
     parser.add_argument("--no-crops", action="store_true",
                         help="remove crop controls and send only full frames to vision")
     parser.add_argument("--out-dir", type=Path, default=Path("results/agqa_paired"))
@@ -712,6 +716,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         "crop_side": args.crop_side,
         "allow_crops": not args.no_crops,
     }
+    if not args.uniform_sampling:
+        config["adaptive_sampling"] = True
     if args.examples is not None:
         # Added only when used, so manifests of earlier runs still match on resume.
         config.update({
@@ -813,6 +819,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                 answer_choices=answer_choices,
                 allow_crops=not args.no_crops,
                 max_images_sent=args.max_images_sent,
+                adaptive_sampling=not args.uniform_sampling,
                 examples=examples,
                 examples_format=args.examples_format,
                 max_examples=args.max_examples,

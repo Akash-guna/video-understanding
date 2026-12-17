@@ -44,11 +44,12 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
               max_images_sent: int | None = 15,
               examples: list[ex.Example] | None = None,
               examples_format: str = "system",
-              max_examples: int | None = None) -> AgentResult:
+              max_examples: int | None = None, adaptive_sampling: bool = True) -> AgentResult:
     cost = CostLog()
     tb = ToolBox(svt, cost, frames=frames, verifier=verifier, enable_verify=verify,
                  frames_per_clip=frames_per_clip, crop_side=crop_side,
-                 enable_crops=allow_crops, max_images_sent=max_images_sent)
+                 enable_crops=allow_crops, max_images_sent=max_images_sent,
+                 adaptive_sampling=adaptive_sampling)
     if svt is None and not tb.enable_video:
         raise ValueError("agent needs an SVT or enabled video inspection tools")
     system = system_prompt or planner_system(
@@ -69,6 +70,13 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
         system += (
             "\n\nCropping is disabled for this run. All visual tools use full frames; "
             "never request a crop."
+        )
+    if tb.enable_video and adaptive_sampling:
+        system += (
+            "\n\nWhen an event time is unknown, scan with 4-6 interval samples, saving "
+            "images for follow-up. sampled_at lists actual frames in seconds. If the action "
+            "is unclear, narrow the range around the relevant samples and call inspect_interval "
+            "with refine=true to see unseen frames in the gaps. Stop once evidence suffices."
         )
     if tb.enable_video and max_images_sent is not None:
         system += (

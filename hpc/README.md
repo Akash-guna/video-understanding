@@ -354,7 +354,7 @@ include cached prompts, so they cannot establish compute time or dollar cost.
 For each question, match planner calls by ordinal position up to the shorter
 run length, including any forced answer calls. This controls for the number of
 turns in the matched portion. The actions at the same position can differ.
-The eight components partition the gap exactly before rounding.
+The components partition the gap exactly before rounding.
 
 - The first prompt size is a reference level. For M matched calls, count
   it once initially and M-1 times on follow-ups. It includes tool schemas,
@@ -363,7 +363,8 @@ The eight components partition the gap exactly before rounding.
   reference. A schema removal can make this negative.
 - Count generated output separately. All input and output beyond M enter
   the unmatched rows, including any accumulated history in those prompts.
-- The last two rows cover calls outside the planner.
+- Example selector inputs and outputs have their own rows. The final two rows
+  cover the remaining calls outside the planner.
 
 The action breakdown partitions matched growth. If the prompt grows by 100
 tokens between calls one and two of four matched calls, that change contributes
@@ -416,3 +417,52 @@ limit selection to one. The default dynamic cap is two. Without the dynamic
 flag the original file-order behavior applies. Inspect `example_questions`
 and `examples_used` in each trace to audit what the agent saw. The built-in
 few-shot instructions and tool definitions are unchanged.
+
+### Compare rules, hybrid selection and LLM selection
+
+The `hybrid` and `llm` variants reuse the served planner model for a separate
+text-only request before planning. Both first discard examples using unavailable
+tools. If fewer than two candidates remain, the selector skips inference.
+This includes the bundled video-only case.
+
+- `dynamic` uses the existing keyword rules.
+- `hybrid` uses rules when the question has one specific intent and exactly
+  one example has that same intent alone. Missing, generic activity, ambiguous
+  and compound matches go to the model.
+- `llm` asks the model whenever there is a choice.
+
+The selector sees the incoming question and candidate IDs, questions and
+tool names. It receives no video, answer labels or example results. It returns
+one or two IDs by default. Thinking is off, temperature is zero and the
+output limit is 32 tokens. Invalid IDs, malformed responses and request errors
+fall back to the dynamic rules. The selection request does not consume a
+planner step. Completed calls count toward total tokens and model latency,
+including replies that triggered fallback. Request timeouts contribute to
+wall time but have no reported token usage.
+
+Run from the HPC project directory. Existing compatible runs resume under
+the same root. To repeat all variants from scratch use a fresh output root.
+
+```bash
+mkdir -p logs
+MODEL_KEY=qwen35-4b MAX_VIDEOS=100 QUESTIONS_PER_VIDEO=1 SEED=42 THINKING=off \
+  VARIANTS="examples dynamic hybrid llm" OUT_ROOT=results/agqa_meta \
+  EXTRA_ARGS="--max-steps 10 --max-images-sent 15" \
+  sbatch --time=06:00:00 hpc/eval_agqa.slurm
+```
+
+After the job finishes, inspect the all-question and common error-free tables.
+
+```bash
+run=results/agqa_meta/qwen35-4b_v100x1_s42_think-off
+cat "$run/examples-dynamic-hybrid-llm.md"
+python3 svt_agent/token_gap.py "$run/hybrid" --csv "$run/hybrid/token_gap.csv"
+```
+
+The second table excludes a question across all variants if either mode in any
+variant recorded an evaluation error. It includes rule fallbacks. Mean selector
+tokens average over all included questions, including zero-call cases. Check
+`selection_route`, `example_questions` and `cost.summary.selector` in the trace
+for individual decisions. For either Python CLI, pass
+`--examples svt_agent/examples.json --example-selector hybrid` or use
+`--example-selector llm` in place of `--example-selector hybrid`.

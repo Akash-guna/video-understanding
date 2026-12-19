@@ -20,8 +20,10 @@ PARTS = {
     "output": "Matched planner completions",
     "extra_input": "Unmatched planner prompts",
     "extra_output": "Unmatched planner completions",
-    "other_input": "Non-planner prompts (may include images)",
-    "other_output": "Non-planner completions",
+    "selector_input": "Example selector prompts",
+    "selector_output": "Example selector completions",
+    "other_input": "Remaining prompts (may include images)",
+    "other_output": "Remaining completions",
 }
 
 
@@ -45,6 +47,8 @@ def split_calls(trace, metrics):
 
 def components(planner, other, matched):
     initial = planner[0]["prompt_tokens"]
+    selector = [c for c in other if c["role"] == "selector"]
+    other = [c for c in other if c["role"] != "selector"]
     return {
         "initial": initial,
         "repeated": initial * (matched - 1),
@@ -52,6 +56,8 @@ def components(planner, other, matched):
         "output": sum(c["completion_tokens"] for c in planner[:matched]),
         "extra_input": sum(c["prompt_tokens"] for c in planner[matched:]),
         "extra_output": sum(c["completion_tokens"] for c in planner[matched:]),
+        "selector_input": sum(c["prompt_tokens"] for c in selector),
+        "selector_output": sum(c["completion_tokens"] for c in selector),
         "other_input": sum(c["prompt_tokens"] for c in other),
         "other_output": sum(c["completion_tokens"] for c in other),
     }
@@ -100,7 +106,8 @@ def paired(run):
                "extra_calls": len(sides[0][0]) - len(sides[1][0])}
         row.update({key: svt[key] - video[key] for key in PARTS})
         row["gap"] = sum(row[k] for k in PARTS)
-        row["completion_gap"] = row["output"] + row["extra_output"] + row["other_output"]
+        row["completion_gap"] = (row["output"] + row["extra_output"] + row["selector_output"]
+                                 + row["other_output"])
         row["prompt_gap"] = row["gap"] - row["completion_gap"]
         counts = [[c.get("reasoning_tokens") for c in p] for p, _ in sides]
         row["planner_reasoning_gap"] = (

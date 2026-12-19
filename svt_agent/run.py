@@ -20,6 +20,7 @@ import json
 from pathlib import Path
 
 from .agent import run_agent
+from .example_selector import add_selector_flags, make_selector
 from .examples import load_examples
 from .frames import VideoFrames, frame_source_for
 from .llm import OpenAIChat, Reply, ScriptedChat, ToolCall
@@ -88,15 +89,14 @@ def main(argv=None):
     )
     ap.add_argument("--examples-format", choices=["system", "chat", "meta"], default="system",
                     help="render examples into the system prompt or as earlier chat turns")
-    ap.add_argument("--dynamic-examples", action="store_true",
-                    help="select demonstrations by question type (requires --examples, default cap 2)")
+    add_selector_flags(ap)
     ap.add_argument("--max-examples", type=int, default=None,
-                    help="show at most this many usable examples (default: all, or 2 with --dynamic-examples)")
+                    help="show at most this many usable examples (default: all, or 2 with a selector)")
     ap.add_argument("--trace", default=None, help="write the full trace JSON here")
     a = ap.parse_args(argv)
 
-    if a.dynamic_examples and not a.examples:
-        ap.error("--dynamic-examples requires --examples")
+    if (a.dynamic_examples or a.example_selector) and not a.examples:
+        ap.error("example selection requires --examples")
     if a.max_examples is not None and a.max_examples < 0:
         ap.error("--max-examples must be nonnegative")
     if a.max_images_sent < 0:
@@ -124,6 +124,8 @@ def main(argv=None):
     video_path = a.video or (svt.video if svt is not None else None)
     frames = VideoFrames(video_path) if video_path else frame_source_for(svt) if svt else None
     if a.model == "fake":
+        if a.example_selector:
+            ap.error("--example-selector requires a served model")
         if svt is None:
             ap.error("the built-in fake model exercises SVT tools and requires --svt")
         planner, verifier = fake_models()
@@ -139,7 +141,10 @@ def main(argv=None):
                     system_prompt=system_prompt, allow_crops=not a.no_crops,
                     max_images_sent=a.max_images_sent, examples=examples,
                     examples_format=a.examples_format, max_examples=a.max_examples,
-                    dynamic_examples=a.dynamic_examples)
+                    dynamic_examples=a.dynamic_examples,
+                    example_selector=make_selector(a.example_selector, a.base_url, a.model))
+    if a.example_selector:
+        print("Selected via", res.selection_route, res.example_questions)
     print("ANSWER:", res.answer)
     print("STOP:", res.stop_reason, "| steps:", res.steps)
     for q in res.queries:

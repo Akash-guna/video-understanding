@@ -196,13 +196,16 @@ def repeated_calls(events: list[dict]) -> int:
 def token_profile(trace: dict) -> dict:
     calls = (trace.get("cost") or {}).get("calls") or []
     planner = [c for c in calls if c.get("role") == "planner"]
-    visual = [c for c in calls if c.get("role") != "planner"]
+    selector = [c for c in calls if c.get("role") == "selector"]
+    visual = [c for c in calls if c.get("role") not in ("planner", "selector")]
     tokens = lambda cs: sum(c.get("prompt_tokens", 0) + c.get("completion_tokens", 0)  # noqa: E731
                             for c in cs)
     return {
         "planner_calls": len(planner),
         "planner_tokens": tokens(planner),
         "visual_tokens": tokens(visual),
+        "selector_tokens": tokens(selector),
+        "total_tokens": tokens(calls),
         "first_prompt": planner[0].get("prompt_tokens", 0) if planner else 0,
         "last_prompt": planner[-1].get("prompt_tokens", 0) if planner else 0,
     }
@@ -312,6 +315,7 @@ def report(run: dict, result: dict, show_questions: bool) -> str:
         ("planner tokens", lambda m: f"{m['tokens'].get('planner_tokens', 0):,.0f}"),
         ("  first-call prompt", lambda m: f"{m['tokens'].get('first_prompt', 0):,.0f}"),
         ("  last-call prompt", lambda m: f"{m['tokens'].get('last_prompt', 0):,.0f}"),
+        ("selector tokens", lambda m: f"{m['tokens'].get('selector_tokens', 0):,.0f}"),
         ("inspector tokens", lambda m: f"{m['tokens'].get('visual_tokens', 0):,.0f}"),
         ("images", lambda m: f"{m['images']:.1f}"),
         ("repeated identical calls", lambda m: str(m["repeats"])),
@@ -361,8 +365,8 @@ def summary_table(runs: list[tuple[dict, dict]]) -> str:
             f"{svt['failed']['query_svt']}/{svt['empty']['query_svt']} of "
             f"{svt['tools']['query_svt']}",
             _pct(svt["guided"], svt["inspections"]).split(" ")[-1].strip("()"),
-            f"{svt['tokens'].get('planner_tokens', 0) + svt['tokens'].get('visual_tokens', 0):,.0f}",
-            f"{video['tokens'].get('planner_tokens', 0) + video['tokens'].get('visual_tokens', 0):,.0f}",
+            f"{svt['tokens'].get('total_tokens', 0):,.0f}",
+            f"{video['tokens'].get('total_tokens', 0):,.0f}",
             f"{svt['images']:.1f}", f"{video['images']:.1f}",
         ))
     widths = [max(len(row[i]) for row in rows) for i in range(len(header))]

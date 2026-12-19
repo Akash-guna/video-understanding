@@ -13,7 +13,7 @@
 #   MAX_VIDEOS, SEED     seeded video sample (default 20, 42)
 #   QUESTIONS_PER_VIDEO  default 1
 #   THINKING             off | low | medium | xhigh (default off)
-#   VARIANTS             any of: base examples dynamic meta examples-chat (default "base examples")
+#   VARIANTS             any of: base examples dynamic hybrid llm meta examples-chat (default "base examples")
 #   EXAMPLES             example file (default svt_agent/examples.json)
 #   OUT_ROOT             default results/agqa; one subfolder per setting, so a rerun resumes
 #   EXTRA_ARGS           passed through to eval_agqa, e.g. "--max-steps 12 --verbose"
@@ -49,8 +49,8 @@ for need in data/agqa/questions/test_balanced.txt data/agqa/questions/answer_voc
 done
 for variant in $VARIANTS; do
   case "$variant" in
-    base|examples|dynamic|meta|examples-chat) ;;
-    *) echo "unknown variant '$variant' (use base, examples, dynamic, meta, examples-chat)" >&2; exit 1 ;;
+    base|examples|dynamic|hybrid|llm|meta|examples-chat) ;;
+    *) echo "unknown variant '$variant' (use base, examples, dynamic, hybrid, llm, meta, examples-chat)" >&2; exit 1 ;;
   esac
 done
 
@@ -67,6 +67,7 @@ for variant in $VARIANTS; do
   case "$variant" in
     meta)          args=(--examples "$EXAMPLES" --examples-format meta) ;;
     examples)      args=(--examples "$EXAMPLES" --examples-format system) ;;
+    hybrid|llm)    args=(--examples "$EXAMPLES" --examples-format system --example-selector "$variant") ;;
     dynamic)       args=(--examples "$EXAMPLES" --examples-format system --dynamic-examples) ;;
     examples-chat) args=(--examples "$EXAMPLES" --examples-format chat) ;;
   esac
@@ -93,6 +94,7 @@ rows = [("run", "n", "SVT acc", "video acc", "SVT tokens", "video tokens", "SVT 
 table = ["| Variant | Mode | Questions | Accuracy | Mean tokens | Mean images | Forced answers |",
          "|---|---|---:|---:|---:|---:|---:|"]
 ids = None
+runs = {}
 for d in sys.argv[1:]:
     s = json.loads((Path(d) / "summary.json").read_text())
     v, o = s["svt"], s["video_only"]
@@ -104,6 +106,7 @@ for d in sys.argv[1:]:
     if not current or len(current) != len(records) or (ids is not None and current != ids):
         sys.exit("Cannot compare runs with empty, duplicate or different question IDs")
     ids = current
+    runs[Path(d).name] = records
     for mode in ("svt", "video_only"):
         m = s[mode]
         table.append(f"| {Path(d).name} | {mode} | {len(records)} | {m['accuracy']:.1%} | "
@@ -112,6 +115,26 @@ for d in sys.argv[1:]:
                  v["total_tokens"], o["total_tokens"], v["images_sent"], o["images_sent"],
                  forced["svt"], forced["video_only"]))
 report = Path(sys.argv[1]).parent / ("-".join(row[0] for row in rows[1:]) + ".md")
+if {"hybrid", "llm"} & runs.keys():
+    # Same successful questions across both modes of every requested variant.
+    valid = ids - {r["question_id"] for records in runs.values() for r in records
+                   if r["svt"].get("error") or r["video_only"].get("error")}
+    table.extend(["", f"### Shared error-free questions ({len(valid)} of {len(ids)})", "",
+                  "| Variant | Mode | Accuracy | Mean tokens | Selector replies | Fallbacks | Mean selector tokens |",
+                  "|---|---|---:|---:|---:|---:|---:|"])
+    for variant, records in runs.items():
+        for mode in ("svt", "video_only"):
+            group = [r[mode] for r in records if r["question_id"] in valid]
+            if not group:
+                continue
+            costs = [m.get("by_role", {}).get("selector", {}) for m in group]
+            replies = sum(c.get("calls", 0) for c in costs)
+            tokens = sum(c.get("prompt_tokens", 0) + c.get("completion_tokens", 0) for c in costs)
+            fallbacks = sum(m.get("selection_route", "").startswith("fallback") for m in group)
+            accuracy = sum(m["correct"] for m in group) / len(group)
+            total = sum(m["total_tokens"] for m in group) / len(group)
+            table.append(f"| {variant} | {mode} | {accuracy:.1%} | {total:,.0f} | "
+                         f"{replies} | {fallbacks} | {tokens / len(group):,.1f} |")
 report.write_text("\n".join(table) + "\n")
 print("Comparison written to", report)
 widths = [max(len(str(r[i])) for r in rows) for i in range(len(rows[0]))]

@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass, field
 
 from . import examples as ex
+from .example_selector import ExampleSelector
 from .frames import FrameSource
 from .llm import CostLog
 from .prompts import planner_system
@@ -26,6 +27,7 @@ class AgentResult:
     messages: list[dict] = field(default_factory=list)
     raw_answer: str | None = None
     examples_used: int = 0
+    selection_route: str = "static"
     example_questions: list[str] = field(default_factory=list)
 
     def to_json(self, with_messages: bool = False) -> dict:
@@ -46,7 +48,8 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
               examples: list[ex.Example] | None = None,
               examples_format: str = "system",
               max_examples: int | None = None,
-              dynamic_examples: bool = False) -> AgentResult:
+              dynamic_examples: bool = False,
+              example_selector: ExampleSelector | None = None) -> AgentResult:
     cost = CostLog()
     tb = ToolBox(svt, cost, frames=frames, verifier=verifier, enable_verify=verify,
                  frames_per_clip=frames_per_clip, crop_side=crop_side,
@@ -84,7 +87,14 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
     available = {t["function"]["name"] for t in tb.specs()}
     if max_examples is not None and max_examples < 0:
         raise ValueError("max_examples must be nonnegative")
-    if dynamic_examples:
+    route = "static"
+    if example_selector is not None:
+        if dynamic_examples:
+            raise ValueError("choose only one example selection policy")
+        shown, route = example_selector.select(
+            question, ex.usable(examples or [], available), max_examples, cost)
+    elif dynamic_examples:
+        route = "rules"
         shown = ex.select_dynamic(question, ex.usable(examples or [], available), max_examples)
     else:
         shown = ex.usable(examples or [], available, max_examples)
@@ -174,7 +184,7 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
         queries=tb.queries, verifications=tb.verifications,
         video_inspections=tb.video_inspections, cost=cost.to_json(), messages=msgs,
         raw_answer=raw_answer, examples_used=len(shown),
-        example_questions=[e.question for e in shown],
+        example_questions=[e.question for e in shown], selection_route=route,
     )
 
 

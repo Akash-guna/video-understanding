@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .agent import AgentResult, run_agent
+from .example_selector import add_selector_flags, make_selector
 from .examples import Example, load_examples
 from .frames import VideoFrames
 from .llm import OpenAIChat
@@ -278,6 +279,8 @@ def compact_metrics(result: AgentResult, gold: Any, wall_s: float) -> dict[str, 
         "relaxed_match": scores["relaxed_match"],
         "stop": result.stop_reason,
         "steps": result.steps,
+        "selection_route": result.selection_route,
+        "examples_used": result.examples_used,
         "llm_calls": summary.get("llm_calls", 0),
         "tool_errors": summary.get("tool_errors", 0),
         "svt_calls": summary.get("svt_calls", 0),
@@ -353,6 +356,7 @@ def run_mode(
     examples_format: str = "system",
     max_examples: int | None = None,
     dynamic_examples: bool = False,
+    example_selector=None,
 ) -> tuple[dict[str, Any], AgentResult | None]:
     started = time.monotonic()
     try:
@@ -376,6 +380,7 @@ def run_mode(
             examples_format=examples_format,
             max_examples=max_examples,
             dynamic_examples=dynamic_examples,
+            example_selector=example_selector,
         )
         return compact_metrics(result, gold, time.monotonic() - started), result
     except Exception as error:  # one failed sample must not stop a long benchmark
@@ -417,6 +422,7 @@ def flatten_csv(record: dict[str, Any]) -> dict[str, Any]:
     for mode in ("svt", "video_only"):
         metrics = record[mode]
         for key in (
+            "selection_route", "examples_used",
             "raw_answer", "predicted_answer", "correct", "exact_match",
             "legacy_relaxed_match", "stop", "steps", "llm_calls",
             "tool_errors", "svt_calls", "prompt_tokens", "completion_tokens", "total_tokens",
@@ -653,8 +659,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="in-context example file; each mode sees only examples whose "
                              "tools it has")
     parser.add_argument("--examples-format", choices=["system", "chat", "meta"], default="system")
-    parser.add_argument("--dynamic-examples", action="store_true",
-                        help="select demonstrations by question type (requires --examples, default cap 2)")
+    add_selector_flags(parser)
     parser.add_argument("--max-examples", type=int, default=None)
     parser.add_argument(
         "--max-images-sent", type=int, default=15,
@@ -678,8 +683,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--max-videos must be at least 1")
     if args.questions_per_video < 1:
         parser.error("--questions-per-video must be at least 1")
-    if args.dynamic_examples and not args.examples:
-        parser.error("--dynamic-examples requires --examples")
+    if (args.dynamic_examples or args.example_selector) and not args.examples:
+        parser.error("example selection requires --examples")
     if args.max_examples is not None and args.max_examples < 0:
         parser.error("--max-examples must be nonnegative")
     if args.max_images_sent < 0:
@@ -730,6 +735,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         })
     if args.dynamic_examples:
         config["example_selection"] = "dynamic_v1"
+    elif args.example_selector:
+        config["example_selection"] = f"{args.example_selector}_v1"
     manifest_path = args.out_dir / "manifest.json"
     if manifest_path.exists() and json.loads(manifest_path.read_text()) != config:
         raise ValueError(
@@ -771,6 +778,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         reasoning_effort=args.thinking if think else None,
     )
     verifier = OpenAIChat(args.base_url, args.model, thinking=False, max_tokens=256)
+    selector = make_selector(args.example_selector, args.base_url, args.model)
     svt_prompt = read_prompt(args.svt_system_prompt)
     examples = load_examples(args.examples) if args.examples is not None else None
     video_prompt = read_prompt(args.video_system_prompt)
@@ -827,6 +835,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                 examples_format=args.examples_format,
                 max_examples=args.max_examples,
                 dynamic_examples=args.dynamic_examples,
+                example_selector=selector,
             )
             svt_metrics, svt_result = run_mode(
                 "svt", system_prompt=svt_prompt, **common

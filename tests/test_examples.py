@@ -222,3 +222,102 @@ def test_dynamic_manifest_prevents_mixing_selection_policies(tmp_path, monkeypat
     assert json.loads((tmp_path / "manifest.json").read_text())["example_selection"] == "dynamic_v1"
     with pytest.raises(ValueError, match="different benchmark configuration"):
         eval_agqa.main(args)
+
+
+@pytest.mark.parametrize("question,route,index", [
+    ("How many times did they sit?", "rules", 2),
+    ("What is the colour of the towel?", "rules", 1),
+    ("What did they do following the opening of the fridge?", "llm", 3),
+    ("What happened?", "llm", 3),
+    ("What did they touch after sitting?", "llm", 3),
+])
+def test_hybrid_routing(question, route, index):
+    from svt_agent.example_selector import ExampleSelector
+
+    examples = load_examples()
+    def choose(messages, tools):
+        assert route == "llm" and not tools
+        request = json.loads(messages[1]["content"])
+        assert request["question"] == question
+        assert all(set(o) == {"id", "question", "tools"} for o in request["options"])
+        return Reply("[4]")
+
+    cost = CostLog()
+    chosen, via = ExampleSelector("hybrid", ScriptedChat(choose)).select(
+        question, examples, None, cost)
+    assert via == route and chosen == [examples[index]]
+    assert len(cost.calls) == (route == "llm")
+
+
+@pytest.mark.parametrize("bad", ["", "[]", "[0]", "[1,1]", "[true]", "[7]", "[1,2,3]",
+                                 "{}", "1", "[[1]]", "[1.0]", "Here is my answer."])
+def test_invalid_selector_replies_cost_tokens_and_revert_to_rules(bad):
+    from svt_agent.example_selector import ExampleSelector
+
+    cost = CostLog()
+    examples = load_examples()
+    model = ScriptedChat([Reply(bad)])
+    chosen, route = ExampleSelector("llm", model).select("What colour?", examples, None, cost)
+    assert route == "fallback_invalid" and chosen == [examples[1]]
+    assert cost.summary()["selector"]["calls"] == 1
+
+
+def test_selector_timeout_and_no_choice_paths():
+    from svt_agent.example_selector import ExampleSelector
+
+    def timeout(messages, tools):
+        raise TimeoutError()
+
+    examples = load_examples()
+    selector = ExampleSelector("llm", ScriptedChat(timeout))
+    cost = CostLog()
+    assert selector.select("q", examples, 0, cost) == ([], "empty")
+    assert selector.select("q", [], None, cost) == ([], "empty")
+    assert selector.select("q", examples[-1:], None, cost) == (examples[-1:], "single")
+    assert selector.select("What color?", examples, 1, cost) == ([examples[1]], "fallback_TimeoutError")
+    assert not cost.calls
+
+
+def test_selector_cost_included_once_outside_planner(class_svt):
+    from svt_agent.analyze_agqa import token_profile
+    from svt_agent.eval_agqa import compact_metrics
+    from svt_agent.example_selector import ExampleSelector
+    from svt_agent.token_gap import split_calls, components, PARTS
+
+    seen = []
+    examples = load_examples()
+    selector = ExampleSelector("llm", ScriptedChat([
+        Reply("[4,1]", prompt_tokens=221, completion_tokens=5, latency_s=0.35)]))
+    result = run_agent("Which object did they pick up?", class_svt, _answer_immediately(seen),
+                       frames=FakeVideo(), verifier=_vision(), examples=examples,
+                       example_selector=selector, max_steps=1)
+    assert result.selection_route == "llm" and result.steps == 1
+    assert result.example_questions == [examples[i].question for i in (3, 0)]
+    assert len(seen[0]) == 2
+    metrics = compact_metrics(result, "done", 1.0)
+    profile = token_profile(result.to_json())
+    assert metrics["llm_calls"] == 2 and metrics["llm_latency_s"] == 0.35
+    assert profile["selector_tokens"] == 226 and profile["visual_tokens"] == 0
+    assert metrics["total_tokens"] == profile["planner_tokens"] + 226
+    parts = components(*split_calls(result.to_json(), metrics), 1)
+    assert parts["selector_input"] == 221 and parts["selector_output"] == 5
+    assert sum(parts[k] for k in PARTS) == metrics["total_tokens"]
+    video = run_agent("Which object did they pick up?", None, _answer_immediately([]),
+                      frames=FakeVideo(), verifier=_vision(), examples=examples,
+                      example_selector=selector)
+    assert video.selection_route == "single" and video.example_questions == [examples[-1].question]
+
+
+def test_selector_cli_and_manifest(tmp_path, monkeypatch):
+    from svt_agent import eval_agqa
+
+    args = ["--model", "test", "--examples", str(DEFAULT_EXAMPLES), "--out-dir", str(tmp_path)]
+    with pytest.raises(SystemExit):
+        eval_agqa.parse_args(args + ["--dynamic-examples", "--example-selector", "llm"])
+    monkeypatch.setattr(eval_agqa, "eligible_video_ids", lambda *args: set())
+    monkeypatch.setattr(eval_agqa, "video_ids_with_questions", lambda *args: [])
+    monkeypatch.setattr(eval_agqa, "sample_questions", lambda *args: [])
+    with pytest.raises(ValueError, match="no AGQA questions"):
+        eval_agqa.main(args + ["--example-selector", "hybrid"])
+    with pytest.raises(ValueError, match="different benchmark configuration"):
+        eval_agqa.main(args + ["--example-selector", "llm"])

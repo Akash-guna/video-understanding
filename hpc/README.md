@@ -508,3 +508,43 @@ system prompt in each trace shows the actual summaries. Review these for
 factual consistency, since the validation checks structure and length only.
 The same mode is available in both CLIs with
 `--examples svt_agent/examples.json --examples-format compressed`.
+
+### Keep the two closest demonstrations in full
+
+The `guided` variant ranks compatible examples by the reasoning task, evidence
+needed and tool sequence for each question. One request returns two ranked
+IDs and summaries of the remaining examples. The agent copies both full
+transcripts from the library, including arguments, tool results and answers.
+It instructs the planner to follow the first template, use the second for
+complementary steps or recovery, and adapt both to the current evidence.
+The prompt guides the planner without enforcing a fixed sequence.
+
+With the bundled library, SVT receives two complete demonstrations and four
+brief references. Video-only receives its single eligible transcript and skips
+the ranking call. Invalid rankings fall back to two rule-based choices.
+An invalid summary falls back to the stored strategy note when available.
+The traces record the full demonstration questions in rank order under
+`guided_templates`, along with the actual prompt and `selection_route`.
+The ranking and summarization call is charged to the compressor role.
+
+For comparison with the earlier question-conditioned compression experiment,
+use the same output root after any previous jobs finish writing there.
+
+```bash
+mkdir -p logs
+MODEL_KEY=qwen35-4b MAX_VIDEOS=100 QUESTIONS_PER_VIDEO=1 SEED=42 THINKING=off \
+  VARIANTS="examples compressed guided" OUT_ROOT=results/agqa_question_compression \
+  EXTRA_ARGS="--max-steps 10 --max-images-sent 15" \
+  sbatch --time=06:00:00 hpc/eval_agqa.slurm
+```
+
+After completion, read the comparison and paired token breakdown.
+
+```bash
+run=results/agqa_question_compression/qwen35-4b_v100x1_s42_think-off
+cat "$run/examples-compressed-guided.md"
+python3 svt_agent/token_gap.py "$run/guided"
+```
+
+To run just this variant set `VARIANTS="guided"`. For either Python CLI, use
+`--examples svt_agent/examples.json --examples-format guided`.

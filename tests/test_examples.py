@@ -415,7 +415,8 @@ def test_compression_is_independent_of_selection():
             parse_args(args + flags)
 
 
-def test_compression_evaluation_and_resume(class_svt, tmp_path, monkeypatch):
+@pytest.mark.parametrize("fmt", ["compressed", "guided"])
+def test_compression_evaluation_and_resume(class_svt, tmp_path, monkeypatch, fmt):
     from svt_agent import compression, eval_agqa as ev
     from svt_agent.llm import ToolCall
 
@@ -434,17 +435,102 @@ def test_compression_evaluation_and_resume(class_svt, tmp_path, monkeypatch):
     monkeypatch.setattr(ev, "OpenAIChat", lambda *a, **kw: ScriptedChat(answer))
     replies = [Reply(json.dumps({str(i): "Saw evidence." for i in range(1, n + 1)}),
                      prompt_tokens=120, completion_tokens=10) for n in (6, 1)]
+    if fmt == "guided":
+        replies = [Reply(json.dumps({"full": [3, 4], "summaries": {
+            str(i): "Saw evidence." for i in [1, 2, 5, 6]}}))]
     compressor = ScriptedChat(replies)
     monkeypatch.setattr(compression, "make_compressor", lambda *a: compressor)
-    args = ["--examples", str(DEFAULT_EXAMPLES), "--examples-format", "compressed",
+    args = ["--examples", str(DEFAULT_EXAMPLES), "--examples-format", fmt,
             "--model", "test", "--out-dir", str(tmp_path)]
     for _ in range(2):
         summary = ev.main(args)
-        assert summary["config"]["example_compression"] == "question_conditioned_v1"
-        assert summary["svt"]["llm_calls"] == summary["video_only"]["llm_calls"] == 2
+        version = "guided_top_two_v1" if fmt == "guided" else "question_conditioned_v1"
+        assert summary["config"]["example_compression"] == version
+        assert summary["svt"]["llm_calls"] == 2
+        assert summary["video_only"]["llm_calls"] == (1 if fmt == "guided" else 2)
         assert not (tmp_path / "compression.json").exists()
         row = json.loads((tmp_path / "per_question.jsonl").read_text())
         assert row["svt"]["examples_used"] == 6 and row["video_only"]["examples_used"] == 1
-        assert row["svt"]["selection_route"] == row["video_only"]["selection_route"] == "compressed"
+        assert row["svt"]["selection_route"] == fmt
+        assert row["video_only"]["selection_route"] == ("single" if fmt == "guided" else fmt)
         assert 'submit_answer: {"answer":"2"}' in json.loads(
             (tmp_path / "traces/X-1.svt.json").read_text())["messages"][0]["content"]
+
+
+def test_guided_preserves_two_ranked_transcripts_and_summarizes_rest(class_svt):
+    from svt_agent.examples import render_system
+
+    examples = load_examples()
+    first, second = examples[3], examples[0]
+    question = "What object did the person touch before sitting?"
+    expected = [first, second, examples[1], examples[2], examples[4], examples[5]]
+    seen = []
+
+    def rank(messages, tools):
+        data = json.loads(messages[1]["content"])
+        assert set(data) == {"target_question", "worked_examples"}
+        assert data["target_question"] == question
+        assert data["worked_examples"] == render_system(examples)
+        assert not tools
+        return Reply(json.dumps({"full": [4, 1], "summaries": {
+            str(i): f"Short observation {i}." for i in [6, 5, 3, 2]}}))
+
+    result = run_agent(question, class_svt, _answer_immediately(seen), frames=FakeVideo(),
+                       verifier=_vision(), examples=examples, examples_format="guided",
+                       compressor=ScriptedChat(rank))
+    assert result.selection_route == "guided"
+    assert result.guided_templates == [first.question, second.question]
+    assert result.example_questions == [e.question for e in expected]
+    assert result.cost["summary"]["compressor"]["calls"] == 1
+    prompt = seen[0][0]["content"]
+    assert "Follow Example 1" in prompt and "Use Example 2" in prompt
+    # Both unabridged transcripts appear verbatim with original tool args and results.
+    assert render_system([first, second]).split("\n\n", 1)[1] in prompt
+    assert prompt.count("Brief reference") == 4
+    for i in [2, 3, 5, 6]:
+        assert f"Short observation {i}.\nAnswer: {examples[i-1].answer}" in prompt
+    assert all(e.summary is None for e in examples)
+
+
+@pytest.mark.parametrize("raw,route", [
+    ('{"full":[4,4]}', "fallback_ranking"),
+    ('{"full":[true,2]}', "fallback_ranking"),
+    ('{"full":[0,7]}', "fallback_ranking"),
+    ('{"full":[4,1],"summaries":{}}', "fallback_summary"),
+    ('{"full":[4,1],"summaries":{"2":null}}', "fallback_summary"),
+    ('oops', "fallback_invalid"),
+])
+def test_guided_fallback_keeps_exactly_two_templates(raw, route, class_svt):
+    examples = load_examples()
+    seen = []
+    result = run_agent("How often did they sit?", class_svt, _answer_immediately(seen),
+                       frames=FakeVideo(), verifier=_vision(), examples=examples,
+                       examples_format="guided", allow_crops=False, compressor=ScriptedChat([Reply(raw)]))
+    assert result.selection_route == route
+    assert len(set(result.guided_templates)) == 2
+    assert result.guided_templates[0] == examples[3 if route == "fallback_summary" else 2].question
+    assert seen[0][0]["content"].count("Brief reference") == 4
+    assert '"crop"' not in seen[0][0]["content"]
+
+
+def test_guided_video_only_skips_ranking_and_preserves_submission():
+    seen = []
+    result = run_agent("What happens?", None, _answer_immediately(seen), frames=FakeVideo(),
+                       verifier=_vision(), examples=load_examples(), examples_format="guided",
+                       compressor=ScriptedChat([]), answer_choices=["book", "bag"], max_steps=1)
+    assert result.selection_route == "single"
+    assert result.guided_templates == [load_examples()[-1].question]
+    assert "compressor" not in result.cost["summary"]
+    prompt = seen[0][0]["content"]
+    assert "Example 2" not in prompt and "query_svt" not in prompt
+    assert 'submit_answer: {"answer":"sweeping the floor"}' in prompt
+    assert "image_budget" in prompt
+
+
+def test_guided_two_candidates_can_reverse_the_order():
+    from svt_agent.compression import compress
+
+    examples = load_examples()[:2]
+    replies = ScriptedChat([Reply('{"full":[2,1],"summaries":{}}')])
+    chosen, route = compress("What color?", examples, replies, CostLog(), True, guided=True)
+    assert route == "guided" and chosen == examples[::-1]

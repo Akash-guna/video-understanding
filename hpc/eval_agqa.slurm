@@ -13,7 +13,7 @@
 #   MAX_VIDEOS, SEED     seeded video sample (default 20, 42)
 #   QUESTIONS_PER_VIDEO  default 1
 #   THINKING             off | low | medium | xhigh (default off)
-#   VARIANTS             any of: base examples dynamic hybrid llm compressed meta examples-chat (default "base examples")
+#   VARIANTS             any of: base examples dynamic hybrid llm compressed guided meta examples-chat (default "base examples")
 #   EXAMPLES             example file (default svt_agent/examples.json)
 #   OUT_ROOT             default results/agqa; one subfolder per setting, so a rerun resumes
 #   EXTRA_ARGS           passed through to eval_agqa, e.g. "--max-steps 12 --verbose"
@@ -49,8 +49,8 @@ for need in data/agqa/questions/test_balanced.txt data/agqa/questions/answer_voc
 done
 for variant in $VARIANTS; do
   case "$variant" in
-    base|examples|dynamic|hybrid|llm|compressed|meta|examples-chat) ;;
-    *) echo "unknown variant '$variant' (use base, examples, dynamic, hybrid, llm, compressed, meta, examples-chat)" >&2; exit 1 ;;
+    base|examples|dynamic|hybrid|llm|compressed|guided|meta|examples-chat) ;;
+    *) echo "unknown variant '$variant' (use base, examples, dynamic, hybrid, llm, compressed, guided, meta, examples-chat)" >&2; exit 1 ;;
   esac
 done
 
@@ -65,7 +65,7 @@ for variant in $VARIANTS; do
   out="$OUT_ROOT/$setting/$variant"
   args=()
   case "$variant" in
-    meta|compressed) args=(--examples "$EXAMPLES" --examples-format "$variant") ;;
+    meta|compressed|guided) args=(--examples "$EXAMPLES" --examples-format "$variant") ;;
     examples)      args=(--examples "$EXAMPLES" --examples-format system) ;;
     hybrid|llm)    args=(--examples "$EXAMPLES" --examples-format system --example-selector "$variant") ;;
     dynamic)       args=(--examples "$EXAMPLES" --examples-format system --dynamic-examples) ;;
@@ -115,7 +115,7 @@ for d in sys.argv[1:]:
                  v["total_tokens"], o["total_tokens"], v["images_sent"], o["images_sent"],
                  forced["svt"], forced["video_only"]))
 report = Path(sys.argv[1]).parent / ("-".join(row[0] for row in rows[1:]) + ".md")
-if {"hybrid", "llm", "compressed"} & runs.keys():
+if {"hybrid", "llm", "compressed", "guided"} & runs.keys():
     # Same successful questions across both modes of every requested variant.
     valid = ids - {r["question_id"] for records in runs.values() for r in records
                    if r["svt"].get("error") or r["video_only"].get("error")}

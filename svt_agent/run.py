@@ -126,7 +126,7 @@ def main(argv=None):
     video_path = a.video or (svt.video if svt is not None else None)
     frames = VideoFrames(video_path) if video_path else frame_source_for(svt) if svt else None
     if a.model == "fake":
-        if a.example_selector or a.examples_format == "compressed":
+        if a.example_selector or a.examples_format in compression.FORMATS:
             ap.error("model-based example preparation requires a served model")
         if svt is None:
             ap.error("the built-in fake model exercises SVT tools and requires --svt")
@@ -146,7 +146,7 @@ def main(argv=None):
                     dynamic_examples=a.dynamic_examples,
                     compressor=compression.make_compressor(a.examples_format, a.base_url, a.model),
                     example_selector=make_selector(a.example_selector, a.base_url, a.model))
-    if a.example_selector or a.examples_format == "compressed":
+    if a.example_selector or a.examples_format in compression.FORMATS:
         print("Demonstrations:", res.selection_route, res.example_questions)
     print("ANSWER:", res.answer)
     print("STOP:", res.stop_reason, "| steps:", res.steps)

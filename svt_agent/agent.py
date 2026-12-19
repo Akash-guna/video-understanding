@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass, field
 
 from . import examples as ex
-from .compression import compress
+from . import compression
 from .example_selector import ExampleSelector
 from .frames import FrameSource
 from .llm import CostLog
@@ -30,6 +30,7 @@ class AgentResult:
     examples_used: int = 0
     selection_route: str = "static"
     example_questions: list[str] = field(default_factory=list)
+    guided_templates: list[str] = field(default_factory=list)
 
     def to_json(self, with_messages: bool = False) -> dict:
         d = {k: v for k, v in self.__dict__.items() if k != "messages"}
@@ -89,9 +90,9 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
     available = {t["function"]["name"] for t in tb.specs()}
     if max_examples is not None and max_examples < 0:
         raise ValueError("max_examples must be nonnegative")
-    if examples_format == "compressed" and (
+    if examples_format in compression.FORMATS and (
             dynamic_examples or example_selector is not None or max_examples is not None):
-        raise ValueError("compressed format requires all compatible examples")
+        raise ValueError(f"{examples_format} format requires all compatible examples")
     route = "static"
     if example_selector is not None:
         if dynamic_examples:
@@ -105,13 +106,15 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
         shown = ex.usable(examples or [], available, max_examples)
     if not allow_crops:
         shown = ex.without_crops(shown)
-    if examples_format == "compressed":
-        shown, route = compress(question, shown, compressor, cost, allow_crops)
+    guided = examples_format == "guided"
+    if examples_format in compression.FORMATS:
+        shown, route = compression.compress(question, shown, compressor, cost, allow_crops,
+                                            guided=guided)
     demo: list[dict] = []
-    if shown and examples_format in ("system", "meta", "compressed"):
+    if shown and examples_format != "chat":
         system += "\n\n" + ex.render_system(
             shown, submit=bool(answer_choices), meta=examples_format == "meta",
-            compressed=route == "compressed")
+            compressed=route == "compressed", guided=guided)
     elif shown:
         system += "\n\n" + ex.CHAT_NOTE
         demo = ex.render_chat(shown, submit=bool(answer_choices))
@@ -193,6 +196,7 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
         video_inspections=tb.video_inspections, cost=cost.to_json(), messages=msgs,
         raw_answer=raw_answer, examples_used=len(shown),
         example_questions=[e.question for e in shown], selection_route=route,
+        guided_templates=[e.question for e in shown[:2]] if guided else [],
     )
 
 

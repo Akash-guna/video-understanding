@@ -743,6 +743,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         config["example_selection"] = f"{args.example_selector}_v1"
     if args.examples_format == "compressed":
         config["example_compression"] = "question_conditioned_v1"
+    elif args.examples_format == "guided":
+        config["example_compression"] = "guided_top_two_v1"
     manifest_path = args.out_dir / "manifest.json"
     if manifest_path.exists() and json.loads(manifest_path.read_text()) != config:
         raise ValueError(

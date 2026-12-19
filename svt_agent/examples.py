@@ -1,8 +1,9 @@
 """In-context examples for the planner: worked tool-use trajectories.
 
 An example is a question, the tool calls that answer it with their results, and the final
-answer. Examples are stored as JSON (see ``examples.json``) and rendered in one of four ways:
+answer. Examples are stored as JSON (see ``examples.json``) and rendered in one of five ways:
 
+  guided : two full templates followed by concise references
   compressed : original questions, tool sequences and answers with question-specific evidence summaries
   system : text transcripts appended to the system prompt
   meta   : system transcripts with strategy selection and recovery examples
@@ -22,7 +23,7 @@ from pathlib import Path
 from . import dsl
 
 DEFAULT_EXAMPLES = Path(__file__).with_name("examples.json")
-FORMATS = ("system", "chat", "meta", "compressed")
+FORMATS = ("system", "chat", "meta", "compressed", "guided")
 META_GUIDE = """Choose a strategy by the evidence the question requires. Examples of adapting a plan:
 - "What did they carry after standing up?" Locate standing first, then inspect the
 following frames for the carried object. If already standing, look earlier for the transition.
@@ -208,23 +209,37 @@ def without_crops(examples: list[Example]) -> list[Example]:
 
 
 def render_system(examples: list[Example], submit: bool = False, *, meta: bool = False,
-                  compressed: bool = False) -> str:
+                  compressed: bool = False, guided: bool = False) -> str:
     """Text transcripts to append to the system prompt."""
 
     if not examples:
         return ""
     blocks = [SYSTEM_HEADER]
+    if guided:
+        guide = (
+            "Follow Example 1 as your primary template. Use its tool order, argument structure, "
+            "verification steps and answer format when applicable. "
+        )
+        if len(examples) > 1:
+            guide += ("Use Example 2 for complementary steps or when the first plan does not fit. "
+                      "Follow one coherent plan and avoid repeating work. ")
+        blocks.append(guide + "Adapt objects, times and thresholds to this video. Use only the "
+                      "current tool results as evidence. Skip unnecessary steps and answer once supported.")
     if meta:
         blocks.append(META_GUIDE)
     for number, example in enumerate(examples, 1):
-        lines = [f"Example {number}", f"Q: {example.question}"]
+        title = f"Example {number}"
+        if guided and number > 2:
+            title = f"Brief reference {number}"
+        lines = [title, f"Q: {example.question}"]
         if meta and example.note:
             lines.append(f"Strategy — {example.note}")
-        if compressed:
-            if not example.summary:
+        if compressed or (guided and number > 2):
+            if compressed and not example.summary:
                 raise ValueError("prepare compressed demonstrations before planning")
             lines.append("Tools: " + " -> ".join(s.tool for s in example.steps))
-            lines.append("Evidence: " + example.summary)
+            if example.summary:
+                lines.append(("Summary: " if guided else "Evidence: ") + example.summary)
         else:
             for step in example.steps:
                 if step.note:

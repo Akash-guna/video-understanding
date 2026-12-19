@@ -32,6 +32,20 @@ set -euo pipefail
 source "${SLURM_SUBMIT_DIR:-.}/hpc/common.sh"
 cd "$PROJ_DIR"
 
+# Keep diagnostics best-effort and preserve the evaluator's exit status.
+VLLM_PID=""
+finish_agqa_evaluation() {
+  local status=$?
+  trap - EXIT
+  if [ -n "$VLLM_PID" ]; then kill "$VLLM_PID" 2>/dev/null || true; fi
+  if [ -f hpc/check_eval.py ] && [ -n "${SLURM_JOB_ID:-}" ]; then
+    echo "=== AGQA diagnostics ==="
+    python3 hpc/check_eval.py "$SLURM_JOB_ID" --exit-code "$status" || true
+  fi
+  exit "$status"
+}
+trap finish_agqa_evaluation EXIT
+
 MODEL_KEY="${MODEL_KEY:-qwen35-4b}"
 MAX_VIDEOS="${MAX_VIDEOS:-20}"
 SEED="${SEED:-42}"
@@ -43,6 +57,7 @@ OUT_ROOT="${OUT_ROOT:-results/agqa}"
 EXTRA_ARGS="${EXTRA_ARGS:-}"
 export TEXT_ONLY=0   # the video-only baseline sends frames
 
+echo "AGQA launch checkout $(git rev-parse --short HEAD 2>/dev/null || echo unknown), variants $VARIANTS"
 for need in data/agqa/questions/test_balanced.txt data/agqa/questions/answer_vocabulary.json \
             data/agqa/svt; do
   [ -e "$need" ] || { echo "missing $need: run hpc/prepare_agqa.sh first" >&2; exit 1; }
@@ -56,7 +71,6 @@ done
 
 PORT=$((8000 + SLURM_JOB_ID % 1000))
 start_vllm "$MODEL_KEY" "$PORT"
-trap 'kill $VLLM_PID 2>/dev/null || true' EXIT
 
 setting="${MODEL_KEY}_v${MAX_VIDEOS}x${QUESTIONS_PER_VIDEO}_s${SEED}_think-${THINKING}"
 dirs=()

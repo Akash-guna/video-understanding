@@ -548,3 +548,38 @@ python3 svt_agent/token_gap.py "$run/guided"
 
 To run just this variant set `VARIANTS="guided"`. For either Python CLI, use
 `--examples svt_agent/examples.json --examples-format guided`.
+
+### Diagnose an AGQA evaluation
+
+From the HPC project root, run the following on the login node. The checker
+uses standard-library Python and reads job metadata, logs and results.
+
+```bash
+python3 hpc/check_eval.py
+```
+
+It selects the highest job ID among recent `eval-agqa` jobs and local logs.
+Pass a job ID for a particular submission, or inspect an output directory
+without Slurm. The files reflect current progress if a later job resumed there.
+
+```bash
+python3 hpc/check_eval.py 123456
+python3 hpc/check_eval.py --run-dir results/agqa_question_compression/qwen35-4b_v100x1_s42_think-off
+```
+
+The checker reports scheduler status, the current checkout, startup errors,
+per-variant progress, malformed records, duplicate IDs, mode errors and
+summary mismatches. An incomplete line during a running job may be a write
+in progress. Recheck after completion. The script never resubmits jobs or
+changes result files.
+
+New submissions append diagnostics to `logs/eval_agqa_<jobid>.out` on normal
+shell exit, including failures, while preserving the job's original exit code.
+Hard kills may skip this hook. Use the standalone checker for older jobs or
+timeouts. If the existing checkout predates the checker, run it directly from
+the fetched branch without switching the working tree.
+
+```bash
+git fetch origin feature/compressed-examples &&
+  git show FETCH_HEAD:hpc/check_eval.py | python3 -
+```

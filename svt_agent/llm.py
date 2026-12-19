@@ -34,6 +34,7 @@ class Reply:
     completion_tokens: int = 0
     latency_s: float = 0.0
     finish_reason: str | None = None
+    reasoning_tokens: int | None = None  # subset of completion tokens, if reported
 
     def as_message(self, keep_reasoning: bool = True) -> dict:
         m: dict = {"role": "assistant", "content": self.content or ""}
@@ -58,6 +59,7 @@ class CallRecord:
     full_frame_images: int = 0
     cropped_images: int = 0
     image_pixels_sent: int = 0
+    reasoning_tokens: int | None = None
 
 
 class CostLog:
@@ -71,7 +73,8 @@ class CostLog:
             image_pixels_sent: int = 0):
         self.calls.append(CallRecord(role, model, reply.prompt_tokens, reply.completion_tokens,
                                      n_images, round(reply.latency_s, 3), len(reply.tool_calls),
-                                     full_frame_images, cropped_images, image_pixels_sent))
+                                     full_frame_images, cropped_images, image_pixels_sent,
+                                     reply.reasoning_tokens))
 
     def summary(self) -> dict:
         out: dict = {
@@ -135,9 +138,10 @@ class OpenAIChat:
         calls = [ToolCall(tc.id, tc.function.name, tc.function.arguments or "{}")
                  for tc in (msg.tool_calls or [])]
         u = r.usage
+        details = getattr(u, "completion_tokens_details", None)
         return Reply(msg.content, calls, reasoning,
                      u.prompt_tokens if u else 0, u.completion_tokens if u else 0,
-                     dt, r.choices[0].finish_reason)
+                     dt, r.choices[0].finish_reason, getattr(details, "reasoning_tokens", None))
 
 
 class ScriptedChat:

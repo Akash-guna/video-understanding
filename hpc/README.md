@@ -333,3 +333,48 @@ six-row table with the following command.
 ```bash
 cat results/agqa_meta/qwen35-4b_v100x1_s42_think-off/base-examples-meta.md
 ```
+
+### Explain the paired token gap
+
+Run this on the login node with Python 3 and an existing evaluation directory.
+It reads `per_question.jsonl` and the two saved traces for each question.
+No model or GPU is needed.
+
+```bash
+run=results/agqa_meta/qwen35-4b_v100x1_s42_think-off/meta
+python3 svt_agent/token_gap.py "$run" --csv "$run/token_gap.csv"
+```
+
+Positive values mean more tokens for SVT. This reverses the savings convention
+in Table 3. Check the number of excluded pairs before comparing averages.
+The input and generated output gaps sum to the total. Visual model input may
+include image tokens. The counts measure reported token volume, which may
+include cached prompts, so they cannot establish compute time or dollar cost.
+
+For each question, match planner calls by ordinal position up to the shorter
+run length, including any forced answer calls. This controls for the number of
+turns in the matched portion. The actions at the same position can differ.
+The eight components partition the gap exactly before rounding.
+
+- The first prompt size is a reference level. For M matched calls, count
+  it once initially and M-1 times on follow-ups. It includes tool schemas,
+  instructions, any examples and the question.
+- Net growth sums each matched follow-up prompt's deviation from that
+  reference. A schema removal can make this negative.
+- Count generated output separately. All input and output beyond M enter
+  the unmatched rows, including any accumulated history in those prompts.
+- The last two rows cover calls outside the planner.
+
+The action breakdown partitions matched growth. If the prompt grows by 100
+tokens between calls one and two of four matched calls, that change contributes
+300 tokens. A later decrease offsets it from that point onward. Each change is
+grouped by the previous assistant action, including a combined label for
+multiple tools. Changes can also reflect assistant messages, tool schemas
+or forced-answer instructions. The labels describe associations and cannot
+isolate the size or causal effect of a particular tool result.
+
+The CSV has one row per complete pair. The `after_*` columns sum to `growth`.
+The optional `planner_reasoning_gap` is already included in completions.
+It is blank unless both sides report reasoning usage for every planner call.
+Old traces still support the rest of the analysis. A thinking setting alone
+does not establish a reasoning-token count.

@@ -321,3 +321,113 @@ def test_selector_cli_and_manifest(tmp_path, monkeypatch):
         eval_agqa.main(args + ["--example-selector", "hybrid"])
     with pytest.raises(ValueError, match="different benchmark configuration"):
         eval_agqa.main(args + ["--example-selector", "llm"])
+
+
+def test_compression_reuses_all_compatible_examples(class_svt, tmp_path, monkeypatch):
+    from svt_agent import compression
+    from svt_agent.examples import render_system
+
+    originals = load_examples()
+    cache = tmp_path / "compression.json"
+    inputs = []
+
+    def summarize(messages, tools):
+        inputs.append(messages[1]["content"])
+        return Reply("Visual inspection confirmed the candidate.", prompt_tokens=300,
+                     completion_tokens=10, latency_s=0.5)
+
+    monkeypatch.setattr(compression, "OpenAIChat", lambda *a, **kw: ScriptedChat(summarize))
+    prepared, cost = compression.prepare(originals, "url", "test", True, cache)
+    assert len(inputs) == len(originals) == cost["calls"]
+    assert cost["total_tokens"] == len(originals) * 310
+    assert all(e.summary is None for e in originals)
+    assert all(e.question in msg for e, msg in zip(originals, inputs))
+    short = render_system(prepared, submit=True, compressed=True)
+    assert short == json.loads(cache.read_text())["preview"]
+    assert len(short) < len(render_system(originals, submit=True))
+    for example in originals:
+        assert example.question in short
+        assert " -> ".join(s.tool for s in example.steps) in short
+        assert 'submit_answer: {"answer":"' + example.answer + '"}' in short
+    for hybrid in [True, False]:
+        seen = []
+        result = run_agent("unseen evaluation question", class_svt if hybrid else None,
+                           _answer_immediately(seen), frames=FakeVideo(), verifier=_vision(),
+                           examples=prepared, examples_format="compressed")
+        assert result.examples_used == (len(originals) if hybrid else 1)
+        assert result.selection_route == "compressed"
+        assert "image_budget" not in seen[0][0]["content"]
+        assert "compressor" not in result.cost["summary"]
+        if not hybrid:
+            assert "query_svt" not in seen[0][0]["content"]
+    assert compression.prepare(originals, "url", "test", True, cache, resume=True) == (prepared, cost)
+    assert len(inputs) == len(originals)
+    with pytest.raises(ValueError, match="incompatible"):
+        compression.prepare(originals[::-1], "url", "test", True, cache)
+    with pytest.raises(ValueError, match="incompatible"):
+        compression.prepare(originals, "url", "test", False, cache)
+    cache.unlink()
+    with pytest.raises(ValueError, match="lack"):
+        compression.prepare(originals, "url", "test", True, cache, resume=True)
+
+
+def test_compression_validates_and_accounts_for_retry(tmp_path, monkeypatch):
+    from svt_agent import compression
+
+    example = load_examples()[:1]
+    cache = tmp_path / "compression.json"
+    replies = [Reply("Use a tight crop."), Reply("A frame confirms the glass was put down.")]
+    monkeypatch.setattr(compression, "OpenAIChat", lambda *a, **kw: ScriptedChat(replies))
+    prepared, cost = compression.prepare(example, "url", "test", False, cache)
+    assert prepared[0].summary == replies[1].content
+    assert "crop" not in prepared[0].steps[1].args
+    assert cost["calls"] == 2
+    cache.unlink()
+    replies[:] = [Reply(""), Reply("truncated", finish_reason="length")]
+    with pytest.raises(ValueError, match="could not compress"):
+        compression.prepare(example, "url", "test", True, cache)
+    assert not cache.exists()
+
+
+def test_compression_is_independent_of_selection():
+    from svt_agent.eval_agqa import parse_args
+
+    args = ["--model", "test", "--examples-format", "compressed"]
+    with pytest.raises(SystemExit):
+        parse_args(args)
+    args += ["--examples", str(DEFAULT_EXAMPLES)]
+    assert parse_args(args).examples_format == "compressed"
+    for flags in (["--dynamic-examples"], ["--example-selector", "llm"], ["--max-examples", "2"]):
+        with pytest.raises(SystemExit):
+            parse_args(args + flags)
+
+
+def test_compression_evaluation_and_resume(class_svt, tmp_path, monkeypatch):
+    from svt_agent import compression, eval_agqa as ev
+    from svt_agent.llm import ToolCall
+
+    question = dict(question_id="X-1", video_id="X", question="Test?", answer="yes")
+    monkeypatch.setattr(ev, "eligible_video_ids", lambda *a: {"X"})
+    monkeypatch.setattr(ev, "video_ids_with_questions", lambda *a: ["X"])
+    monkeypatch.setattr(ev, "sample_questions", lambda *a: [question])
+    monkeypatch.setattr(ev, "load_answer_vocabulary", lambda *a: {})
+    monkeypatch.setattr(ev, "answer_choices_for_question", lambda *a: ["yes", "no"])
+    monkeypatch.setattr(ev, "VideoFrames", lambda *a: FakeVideo())
+    monkeypatch.setattr(ev.SVT, "load", lambda *a, **kw: class_svt)
+
+    def answer(messages, tools):
+        return Reply(None, [ToolCall("test", "submit_answer", '{"answer":"yes"}')])
+
+    monkeypatch.setattr(ev, "OpenAIChat", lambda *a, **kw: ScriptedChat(answer))
+    replies = [Reply("Inspection confirmed the action.", prompt_tokens=120, completion_tokens=10)
+               for _ in load_examples()]
+    compressor = ScriptedChat(replies)
+    monkeypatch.setattr(compression, "OpenAIChat", lambda *a, **kw: compressor)
+    args = ["--examples", str(DEFAULT_EXAMPLES), "--examples-format", "compressed",
+            "--model", "test", "--out-dir", str(tmp_path)]
+    for _ in range(2):
+        summary = ev.main(args)
+        assert summary["example_compression"]["total_tokens"] == 130 * len(replies)
+        assert summary["svt"]["llm_calls"] == 1
+        row = json.loads((tmp_path / "per_question.jsonl").read_text())
+        assert row["svt"]["examples_used"] == 6 and row["video_only"]["examples_used"] == 1

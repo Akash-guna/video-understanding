@@ -87,7 +87,10 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
     available = {t["function"]["name"] for t in tb.specs()}
     if max_examples is not None and max_examples < 0:
         raise ValueError("max_examples must be nonnegative")
-    route = "static"
+    if examples_format == "compressed" and (
+            dynamic_examples or example_selector is not None or max_examples is not None):
+        raise ValueError("compressed format requires all compatible examples")
+    route = "compressed" if examples_format == "compressed" else "static"
     if example_selector is not None:
         if dynamic_examples:
             raise ValueError("choose only one example selection policy")
@@ -101,9 +104,10 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
     if not allow_crops:
         shown = ex.without_crops(shown)
     demo: list[dict] = []
-    if shown and examples_format in ("system", "meta"):
+    if shown and examples_format in ("system", "meta", "compressed"):
         system += "\n\n" + ex.render_system(
-            shown, submit=bool(answer_choices), meta=examples_format == "meta")
+            shown, submit=bool(answer_choices), meta=examples_format == "meta",
+            compressed=examples_format == "compressed")
     elif shown:
         system += "\n\n" + ex.CHAT_NOTE
         demo = ex.render_chat(shown, submit=bool(answer_choices))

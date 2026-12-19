@@ -28,8 +28,9 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .agent import AgentResult, run_agent
+from . import compression
 from .example_selector import add_selector_flags, make_selector
-from .examples import Example, load_examples
+from .examples import FORMATS, Example, load_examples
 from .frames import VideoFrames
 from .llm import OpenAIChat
 from .svt import SVT
@@ -658,7 +659,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--examples", type=Path, default=None,
                         help="in-context example file; each mode sees only examples whose "
                              "tools it has")
-    parser.add_argument("--examples-format", choices=["system", "chat", "meta"], default="system")
+    parser.add_argument("--examples-format", choices=FORMATS, default="system")
     add_selector_flags(parser)
     parser.add_argument("--max-examples", type=int, default=None)
     parser.add_argument(
@@ -679,6 +680,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--verbose", action="store_true",
                         help="print the gold, SVT answer, video-only answer, and metrics")
     args = parser.parse_args(argv)
+    compression.validate_format(parser, args)
     if args.max_videos is not None and args.max_videos < 1:
         parser.error("--max-videos must be at least 1")
     if args.questions_per_video < 1:
@@ -782,6 +784,12 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     svt_prompt = read_prompt(args.svt_system_prompt)
     examples = load_examples(args.examples) if args.examples is not None else None
     video_prompt = read_prompt(args.video_system_prompt)
+    setup_cost = None
+    if args.examples_format == "compressed":
+        examples, setup_cost = compression.prepare(
+            examples, args.base_url, args.model, not args.no_crops,
+            cache=args.out_dir / "compression.json", resume=bool(records))
+        print("One-time demonstration compression", json.dumps(setup_cost))
 
     print(
         f"Eligible videos: {len(available)} | selected: {len(selected)} | "
@@ -897,6 +905,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             writer.writeheader()
             writer.writerows(csv_rows)
     summary = summarize(records, config, time.monotonic() - started)
+    if setup_cost is not None:
+        summary["example_compression"] = setup_cost
     (args.out_dir / "summary.json").write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary, indent=2))
     if wandb_progress is not None:

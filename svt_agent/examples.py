@@ -1,8 +1,9 @@
 """In-context examples for the planner: worked tool-use trajectories.
 
 An example is a question, the tool calls that answer it with their results, and the final
-answer. Examples are stored as JSON (see ``examples.json``) and rendered in one of three ways:
+answer. Examples are stored as JSON (see ``examples.json``) and rendered in one of four ways:
 
+  compressed : original questions, tool sequences and answers with short evidence summaries
   system : text transcripts appended to the system prompt
   meta   : system transcripts with strategy selection and recovery examples
   chat   : earlier conversation turns with real tool calls and tool results
@@ -21,7 +22,7 @@ from pathlib import Path
 from . import dsl
 
 DEFAULT_EXAMPLES = Path(__file__).with_name("examples.json")
-FORMATS = ("system", "chat", "meta")
+FORMATS = ("system", "chat", "meta", "compressed")
 META_GUIDE = """Choose a strategy by the evidence the question requires. Examples of adapting a plan:
 - "What did they carry after standing up?" Locate standing first, then inspect the
 following frames for the carried object. If already standing, look earlier for the transition.
@@ -59,6 +60,7 @@ class Example:
     steps: list[Step]
     answer: str
     note: str | None = None  # strategy shown in meta format
+    summary: str | None = None
     tools: set[str] = field(init=False)
 
     def __post_init__(self):
@@ -201,11 +203,12 @@ def without_crops(examples: list[Example]) -> list[Example]:
     for example in examples:
         steps = [Step(step.tool, {k: v for k, v in step.args.items() if k != "crop"},
                       step.result, step.note) for step in example.steps]
-        out.append(Example(example.question, steps, example.answer, example.note))
+        out.append(Example(example.question, steps, example.answer, example.note, example.summary))
     return out
 
 
-def render_system(examples: list[Example], submit: bool = False, *, meta: bool = False) -> str:
+def render_system(examples: list[Example], submit: bool = False, *, meta: bool = False,
+                  compressed: bool = False) -> str:
     """Text transcripts to append to the system prompt."""
 
     if not examples:
@@ -217,11 +220,17 @@ def render_system(examples: list[Example], submit: bool = False, *, meta: bool =
         lines = [f"Example {number}", f"Q: {example.question}"]
         if meta and example.note:
             lines.append(f"Strategy — {example.note}")
-        for step in example.steps:
-            if step.note:
-                lines.append(f"# {step.note}")
-            lines.append(f"{step.tool}: {_dumps(step.args)}")
-            lines.append(f"-> {_dumps(step.result)}")
+        if compressed:
+            if not example.summary:
+                raise ValueError("prepare compressed demonstrations before planning")
+            lines.append("Tools: " + " -> ".join(s.tool for s in example.steps))
+            lines.append("Evidence: " + example.summary)
+        else:
+            for step in example.steps:
+                if step.note:
+                    lines.append(f"# {step.note}")
+                lines.append(f"{step.tool}: {_dumps(step.args)}")
+                lines.append(f"-> {_dumps(step.result)}")
         final = (f"submit_answer: {_dumps({'answer': example.answer})}" if submit
                  else f"Answer: {example.answer}")
         lines.append(final)

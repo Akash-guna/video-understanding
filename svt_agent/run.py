@@ -20,8 +20,9 @@ import json
 from pathlib import Path
 
 from .agent import run_agent
+from . import compression
 from .example_selector import add_selector_flags, make_selector
-from .examples import load_examples
+from .examples import FORMATS, load_examples
 from .frames import VideoFrames, frame_source_for
 from .llm import OpenAIChat, Reply, ScriptedChat, ToolCall
 from .svt import SVT
@@ -87,13 +88,14 @@ def main(argv=None):
         "--examples", default=None, metavar="PATH",
         help="in-context example file (e.g. svt_agent/examples.json); omitted means none",
     )
-    ap.add_argument("--examples-format", choices=["system", "chat", "meta"], default="system",
+    ap.add_argument("--examples-format", choices=FORMATS, default="system",
                     help="render examples into the system prompt or as earlier chat turns")
     add_selector_flags(ap)
     ap.add_argument("--max-examples", type=int, default=None,
                     help="show at most this many usable examples (default: all, or 2 with a selector)")
     ap.add_argument("--trace", default=None, help="write the full trace JSON here")
     a = ap.parse_args(argv)
+    compression.validate_format(ap, a)
 
     if (a.dynamic_examples or a.example_selector) and not a.examples:
         ap.error("example selection requires --examples")
@@ -124,8 +126,8 @@ def main(argv=None):
     video_path = a.video or (svt.video if svt is not None else None)
     frames = VideoFrames(video_path) if video_path else frame_source_for(svt) if svt else None
     if a.model == "fake":
-        if a.example_selector:
-            ap.error("--example-selector requires a served model")
+        if a.example_selector or a.examples_format == "compressed":
+            ap.error("model-based example preparation requires a served model")
         if svt is None:
             ap.error("the built-in fake model exercises SVT tools and requires --svt")
         planner, verifier = fake_models()
@@ -135,6 +137,9 @@ def main(argv=None):
                              reasoning_effort=a.thinking if think else None)
         verifier = OpenAIChat(a.verifier_base_url or a.base_url, a.verifier_model or a.model,
                               thinking=False, max_tokens=256)
+    if a.examples_format == "compressed":
+        examples, setup_cost = compression.prepare(examples, a.base_url, a.model, not a.no_crops)
+        print("COMPRESSION:", json.dumps(setup_cost))
     res = run_agent(a.question, svt, planner, verifier=verifier, frames=frames,
                     prompt_variant=a.prompt, verify=not a.no_verify, max_steps=a.max_steps,
                     frames_per_clip=a.frames_per_clip, crop_side=a.crop_side,

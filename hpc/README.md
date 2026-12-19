@@ -466,3 +466,42 @@ tokens average over all included questions, including zero-call cases. Check
 for individual decisions. For either Python CLI, pass
 `--examples svt_agent/examples.json --example-selector hybrid` or use
 `--example-selector llm` in place of `--example-selector hybrid`.
+
+### Compress all compatible demonstrations
+
+Compare full system transcripts with one short LLM-generated evidence summary
+per demonstration. The renderer copies the original question, ordered tool
+names (including repeats), and final answer. It omits the detailed arguments
+and tool results. This tests whether retaining strategy coverage compensates
+for losing exact tool syntax. A shorter example in characters may still cost
+more tokens, so check the measured planner input counts.
+
+```bash
+mkdir -p logs
+MODEL_KEY=qwen35-4b MAX_VIDEOS=100 QUESTIONS_PER_VIDEO=1 SEED=42 THINKING=off \
+  VARIANTS="examples compressed" OUT_ROOT=results/agqa_meta \
+  EXTRA_ARGS="--max-steps 10 --max-images-sent 15" \
+  sbatch --time=06:00:00 hpc/eval_agqa.slurm
+```
+
+Use one writer per variant directory. The existing full-example evaluation
+resumes when its manifest matches. The compressor uses the served model with
+thinking off and temperature zero before the first question. It sees one
+worked demonstration per call. Invalid or oversized output gets one retry.
+The AGQA run caches the generated sentences for both modes and subsequent
+resumes. Only tool-compatible examples are shown in each mode.
+
+```bash
+run=results/agqa_meta/qwen35-4b_v100x1_s42_think-off
+cat "$run/examples-compressed.md"
+python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["preview"])' "$run/compressed/compression.json"
+python3 svt_agent/token_gap.py "$run/compressed"
+```
+
+Review the preview for factual errors against `svt_agent/examples.json`.
+The automatic checks validate formatting and length only. Setup tokens and
+latency are recorded in `summary.json` under `example_compression`. Both modes
+share this setup. To estimate average cost for one deployment, add setup
+tokens divided by its total question count to the measured mean for that mode.
+A standalone `svt_agent.run` call with `--examples svt_agent/examples.json
+--examples-format compressed` prepares the library afresh for that invocation.

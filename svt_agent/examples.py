@@ -14,6 +14,7 @@ video-only runs automatically drop examples that use SVT tools.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -134,6 +135,63 @@ def usable(examples: list[Example], tool_names: set[str],
 
     chosen = [example for example in examples if example.tools <= tool_names]
     return chosen if limit is None else chosen[:limit]
+
+
+# In priority order for questions needing more than one strategy. Apply the
+# same rules to demonstration questions, so custom files need no annotations.
+_INTENTS = {
+    "count": r"how many|how often|number of times|twice|more than once",
+    "appearance": r"colou?rs?|shade|appearance|look like|wear(?:ing|s)?|wore|pattern|texture",
+    "order": r"before|after|earlier|later|first|last|while|during|until|longer|shorter|then",
+    "boundary": r"beginning|start|end|initially|finally",
+    "interaction": (r"(?:what|which) (?:object|item|thing)s?|interact\w*|touch\w*|"
+                    r"pick\w*|put\w*|grab\w*|hold\w*|held|carry\w*|carried|take|took|taking"),
+    "activity": r"doing|happen\w*|activit\w*|actions?",
+}
+_STOP = set("a an the and or to of in on at from for is was were are did does do "
+            "what which how person they he she video".split())
+
+
+def _features(question: str) -> tuple[list[str], set[str]]:
+    text = " ".join(re.findall(r"\w+", question.casefold()))
+    intents = [name for name, pattern in _INTENTS.items()
+               if re.search(rf"\b(?:{pattern})\b", text)]
+    return intents, set(text.split()) - _STOP
+
+
+def select_dynamic(question: str, candidates: list[Example],
+                   limit: int | None = None) -> list[Example]:
+    """Select one demo per relevant strategy from tool-compatible candidates."""
+    if limit is None:
+        limit = 2
+    if limit <= 0 or not candidates:
+        return []
+    intents, words = _features(question)
+    features = [_features(e.question) for e in candidates]
+    # Prefer examples matching the wording, preserving file order on ties.
+    ranked = sorted(range(len(candidates)),
+                    key=lambda i: len(words & features[i][1]), reverse=True)
+    chosen = []
+    covered = set()
+    for intent in intents:
+        if intent in covered:
+            continue
+        matches = [i for i in ranked if intent in features[i][0]]
+        if matches:
+            # A plain interaction should prefer the general retrieval demo
+            # over a demo that also requires a time boundary.
+            best = min(matches, key=lambda i: len(set(features[i][0]) - set(intents)))
+            chosen.append(candidates[best])
+            covered.update(features[best][0])
+            if len(chosen) == limit:
+                break
+    if chosen:
+        return chosen
+    # Without an intent match, use vocabulary overlap or the general video demo.
+    best = ranked[0]
+    if not words & features[best][1]:
+        best = next((i for i in ranked if "activity" in features[i][0]), best)
+    return [candidates[best]]
 
 
 def without_crops(examples: list[Example]) -> list[Example]:

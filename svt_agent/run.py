@@ -88,11 +88,17 @@ def main(argv=None):
     )
     ap.add_argument("--examples-format", choices=["system", "chat", "meta"], default="system",
                     help="render examples into the system prompt or as earlier chat turns")
+    ap.add_argument("--dynamic-examples", action="store_true",
+                    help="select demonstrations by question type (requires --examples, default cap 2)")
     ap.add_argument("--max-examples", type=int, default=None,
-                    help="show at most this many usable examples (default: all)")
+                    help="show at most this many usable examples (default: all, or 2 with --dynamic-examples)")
     ap.add_argument("--trace", default=None, help="write the full trace JSON here")
     a = ap.parse_args(argv)
 
+    if a.dynamic_examples and not a.examples:
+        ap.error("--dynamic-examples requires --examples")
+    if a.max_examples is not None and a.max_examples < 0:
+        ap.error("--max-examples must be nonnegative")
     if a.max_images_sent < 0:
         ap.error("--max-images-sent must be nonnegative")
 
@@ -132,7 +138,8 @@ def main(argv=None):
                     frames_per_clip=a.frames_per_clip, crop_side=a.crop_side,
                     system_prompt=system_prompt, allow_crops=not a.no_crops,
                     max_images_sent=a.max_images_sent, examples=examples,
-                    examples_format=a.examples_format, max_examples=a.max_examples)
+                    examples_format=a.examples_format, max_examples=a.max_examples,
+                    dynamic_examples=a.dynamic_examples)
     print("ANSWER:", res.answer)
     print("STOP:", res.stop_reason, "| steps:", res.steps)
     for q in res.queries:

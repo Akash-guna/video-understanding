@@ -4,7 +4,7 @@ import pytest
 from PIL import Image
 
 from svt_agent.agent import run_agent
-from svt_agent.examples import DEFAULT_EXAMPLES, load_examples, usable
+from svt_agent.examples import DEFAULT_EXAMPLES, load_examples, select_dynamic, usable
 from svt_agent.frames import VideoInfo
 from svt_agent.llm import CostLog, Reply, ScriptedChat
 from svt_agent.svt import SVT
@@ -165,3 +165,60 @@ def test_meta_keeps_same_demos_and_adds_strategy(class_svt, hybrid):
     for example in load_examples():
         assert (example.question in prompts["meta"]) == (example.question in prompts["system"])
     assert ("query_svt" in prompts["meta"]) == hybrid
+
+
+@pytest.mark.parametrize("question,indices", [
+    ("Which object did they pick up?", [0]),
+    ("What is the person holding?", [0]),
+    ("What COLOUR was the bag?", [1]),
+    ("How many times did they sit?", [2]),
+    ("Did they sit before opening the door?", [3]),
+    ("Was the person holding a book at the end?", [4]),
+    ("What happened?", [5]),
+    ("Unrecognised request", [5]),
+    ("What did they touch after sitting?", [3, 0]),
+    ("How often did they pick up a bag before sitting?", [2, 3]),
+])
+def test_dynamic_question_selection(question, indices):
+    examples = load_examples()
+    assert select_dynamic(question, examples) == [examples[i] for i in indices]
+
+
+def test_dynamic_limits_and_empty_candidates():
+    examples = load_examples()
+    question = "How often did they pick up a bag before sitting?"
+    assert select_dynamic(question, [], 1) == []
+    assert select_dynamic(question, examples, 0) == []
+    assert select_dynamic(question, examples, 1) == [examples[2]]
+    assert select_dynamic(question, examples, 3) == [examples[i] for i in (2, 3, 0)]
+
+
+@pytest.mark.parametrize("fmt", ["system", "chat", "meta"])
+@pytest.mark.parametrize("hybrid", [True, False])
+def test_dynamic_agent_filters_before_ranking(class_svt, fmt, hybrid):
+    seen = []
+    examples = load_examples()
+    result = run_agent("What color is the bag?", class_svt if hybrid else None,
+                       _answer_immediately(seen), verifier=_vision(), frames=FakeVideo(),
+                       examples=examples, examples_format=fmt, dynamic_examples=True,
+                       allow_crops=False, max_examples=1)
+    selected = examples[1 if hybrid else 5]
+    assert result.examples_used == 1
+    assert result.to_json()["example_questions"] == [selected.question]
+    prompt = json.dumps(seen[0])
+    assert selected.question in prompt and examples[0].question not in prompt
+    assert '"crop"' not in str(seen[0]) and "'crop'" not in str(seen[0])
+
+
+def test_dynamic_manifest_prevents_mixing_selection_policies(tmp_path, monkeypatch):
+    from svt_agent import eval_agqa
+
+    args = ["--model", "test", "--examples", str(DEFAULT_EXAMPLES), "--out-dir", str(tmp_path)]
+    monkeypatch.setattr(eval_agqa, "eligible_video_ids", lambda *args: set())
+    monkeypatch.setattr(eval_agqa, "video_ids_with_questions", lambda *args: [])
+    monkeypatch.setattr(eval_agqa, "sample_questions", lambda *args: [])
+    with pytest.raises(ValueError, match="no AGQA questions"):
+        eval_agqa.main(args + ["--dynamic-examples"])
+    assert json.loads((tmp_path / "manifest.json").read_text())["example_selection"] == "dynamic_v1"
+    with pytest.raises(ValueError, match="different benchmark configuration"):
+        eval_agqa.main(args)

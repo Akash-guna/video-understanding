@@ -26,6 +26,7 @@ class AgentResult:
     messages: list[dict] = field(default_factory=list)
     raw_answer: str | None = None
     examples_used: int = 0
+    example_questions: list[str] = field(default_factory=list)
 
     def to_json(self, with_messages: bool = False) -> dict:
         d = {k: v for k, v in self.__dict__.items() if k != "messages"}
@@ -44,7 +45,8 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
               max_images_sent: int | None = 15,
               examples: list[ex.Example] | None = None,
               examples_format: str = "system",
-              max_examples: int | None = None) -> AgentResult:
+              max_examples: int | None = None,
+              dynamic_examples: bool = False) -> AgentResult:
     cost = CostLog()
     tb = ToolBox(svt, cost, frames=frames, verifier=verifier, enable_verify=verify,
                  frames_per_clip=frames_per_clip, crop_side=crop_side,
@@ -80,7 +82,12 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
     if examples_format not in ex.FORMATS:
         raise ValueError(f"examples_format must be one of {ex.FORMATS}")
     available = {t["function"]["name"] for t in tb.specs()}
-    shown = ex.usable(examples or [], available, max_examples)
+    if max_examples is not None and max_examples < 0:
+        raise ValueError("max_examples must be nonnegative")
+    if dynamic_examples:
+        shown = ex.select_dynamic(question, ex.usable(examples or [], available), max_examples)
+    else:
+        shown = ex.usable(examples or [], available, max_examples)
     if not allow_crops:
         shown = ex.without_crops(shown)
     demo: list[dict] = []
@@ -167,6 +174,7 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
         queries=tb.queries, verifications=tb.verifications,
         video_inspections=tb.video_inspections, cost=cost.to_json(), messages=msgs,
         raw_answer=raw_answer, examples_used=len(shown),
+        example_questions=[e.question for e in shown],
     )
 
 

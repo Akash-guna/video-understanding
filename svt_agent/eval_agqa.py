@@ -352,6 +352,7 @@ def run_mode(
     examples: list[Example] | None = None,
     examples_format: str = "system",
     max_examples: int | None = None,
+    dynamic_examples: bool = False,
 ) -> tuple[dict[str, Any], AgentResult | None]:
     started = time.monotonic()
     try:
@@ -374,6 +375,7 @@ def run_mode(
             examples=examples,
             examples_format=examples_format,
             max_examples=max_examples,
+            dynamic_examples=dynamic_examples,
         )
         return compact_metrics(result, gold, time.monotonic() - started), result
     except Exception as error:  # one failed sample must not stop a long benchmark
@@ -651,6 +653,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="in-context example file; each mode sees only examples whose "
                              "tools it has")
     parser.add_argument("--examples-format", choices=["system", "chat", "meta"], default="system")
+    parser.add_argument("--dynamic-examples", action="store_true",
+                        help="select demonstrations by question type (requires --examples, default cap 2)")
     parser.add_argument("--max-examples", type=int, default=None)
     parser.add_argument(
         "--max-images-sent", type=int, default=15,
@@ -674,6 +678,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--max-videos must be at least 1")
     if args.questions_per_video < 1:
         parser.error("--questions-per-video must be at least 1")
+    if args.dynamic_examples and not args.examples:
+        parser.error("--dynamic-examples requires --examples")
+    if args.max_examples is not None and args.max_examples < 0:
+        parser.error("--max-examples must be nonnegative")
     if args.max_images_sent < 0:
         parser.error("--max-images-sent must be nonnegative")
     return args
@@ -720,6 +728,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             "examples_format": args.examples_format,
             "max_examples": args.max_examples,
         })
+    if args.dynamic_examples:
+        config["example_selection"] = "dynamic_v1"
     manifest_path = args.out_dir / "manifest.json"
     if manifest_path.exists() and json.loads(manifest_path.read_text()) != config:
         raise ValueError(
@@ -816,6 +826,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                 examples=examples,
                 examples_format=args.examples_format,
                 max_examples=args.max_examples,
+                dynamic_examples=args.dynamic_examples,
             )
             svt_metrics, svt_result = run_mode(
                 "svt", system_prompt=svt_prompt, **common

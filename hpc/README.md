@@ -378,3 +378,41 @@ The optional `planner_reasoning_gap` is already included in completions.
 It is blank unless both sides report reasoning usage for every planner call.
 Old traces still support the rest of the analysis. A thinking setting alone
 does not establish a reasoning-token count.
+
+### Compare dynamic demonstration selection with all examples
+
+From the project root on HPC, run the paired evaluation on the same seeded
+questions used for the meta comparison. Completed runs with matching manifests
+under this output root resume automatically.
+
+```bash
+mkdir -p logs
+MODEL_KEY=qwen35-4b MAX_VIDEOS=100 QUESTIONS_PER_VIDEO=1 SEED=42 THINKING=off \
+  VARIANTS="examples dynamic" OUT_ROOT=results/agqa_meta \
+  EXTRA_ARGS="--max-steps 10 --max-images-sent 15" \
+  sbatch --time=06:00:00 hpc/eval_agqa.slurm
+```
+
+Read the results after the job finishes.
+
+```bash
+run=results/agqa_meta/qwen35-4b_v100x1_s42_think-off
+cat "$run/examples-dynamic.md"
+python3 svt_agent/token_gap.py "$run/dynamic" --csv "$run/dynamic/token_gap.csv"
+```
+
+Both variants use system transcripts. The dynamic variant first filters by
+available tools, then matches the question to demonstration questions using
+keywords for counting, appearance, temporal order, time boundaries, object
+interaction and general activity. A compound question can select two examples.
+If no category matches, the selector uses word overlap or a general activity
+example. Ties preserve file order. Selection requires no model call or label.
+Only one bundled demonstration supports video-only mode, so that prompt stays
+the same across both variants.
+
+For a single run, pass `--examples svt_agent/examples.json --dynamic-examples`
+to either `svt_agent.run` or `svt_agent.eval_agqa`. Use `--max-examples 1` to
+limit selection to one. The default dynamic cap is two. Without the dynamic
+flag the original file-order behavior applies. Inspect `example_questions`
+and `examples_used` in each trace to audit what the agent saw. The built-in
+few-shot instructions and tool definitions are unchanged.

@@ -13,7 +13,7 @@
 #   MAX_VIDEOS, SEED     seeded video sample (default 20, 42)
 #   QUESTIONS_PER_VIDEO  default 1
 #   THINKING             off | low | medium | xhigh (default off)
-#   VARIANTS             any of: base examples meta examples-chat (default "base examples")
+#   VARIANTS             any of: base examples dynamic meta examples-chat (default "base examples")
 #   EXAMPLES             example file (default svt_agent/examples.json)
 #   OUT_ROOT             default results/agqa; one subfolder per setting, so a rerun resumes
 #   EXTRA_ARGS           passed through to eval_agqa, e.g. "--max-steps 12 --verbose"
@@ -49,8 +49,8 @@ for need in data/agqa/questions/test_balanced.txt data/agqa/questions/answer_voc
 done
 for variant in $VARIANTS; do
   case "$variant" in
-    base|examples|meta|examples-chat) ;;
-    *) echo "unknown variant '$variant' (use base, examples, meta, examples-chat)" >&2; exit 1 ;;
+    base|examples|dynamic|meta|examples-chat) ;;
+    *) echo "unknown variant '$variant' (use base, examples, dynamic, meta, examples-chat)" >&2; exit 1 ;;
   esac
 done
 
@@ -67,6 +67,7 @@ for variant in $VARIANTS; do
   case "$variant" in
     meta)          args=(--examples "$EXAMPLES" --examples-format meta) ;;
     examples)      args=(--examples "$EXAMPLES" --examples-format system) ;;
+    dynamic)       args=(--examples "$EXAMPLES" --examples-format system --dynamic-examples) ;;
     examples-chat) args=(--examples "$EXAMPLES" --examples-format chat) ;;
   esac
   echo "=== $variant -> $out ==="

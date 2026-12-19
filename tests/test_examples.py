@@ -323,70 +323,83 @@ def test_selector_cli_and_manifest(tmp_path, monkeypatch):
         eval_agqa.main(args + ["--example-selector", "llm"])
 
 
-def test_compression_reuses_all_compatible_examples(class_svt, tmp_path, monkeypatch):
-    from svt_agent import compression
-    from svt_agent.examples import render_system
+def test_question_conditioned_compression(class_svt):
+    from svt_agent.analyze_agqa import token_profile
+    from svt_agent.eval_agqa import compact_metrics
+    from svt_agent.token_gap import components, split_calls, PARTS
 
     originals = load_examples()
-    cache = tmp_path / "compression.json"
     inputs = []
 
     def summarize(messages, tools):
-        inputs.append(messages[1]["content"])
-        return Reply("Visual inspection confirmed the candidate.", prompt_tokens=300,
-                     completion_tokens=10, latency_s=0.5)
+        assert not tools
+        data = json.loads(messages[1]["content"])
+        assert set(data) == {"target_question", "worked_examples"}
+        inputs.append(data)
+        n = data["worked_examples"].count("\nExample ")
+        text = "Emphasize counting." if "many" in data["target_question"] else "Emphasize order."
+        result = {str(i): f"{text} Evidence {i}." for i in range(n, 0, -1)}
+        return Reply(json.dumps(result), prompt_tokens=300, completion_tokens=10, latency_s=0.5)
 
-    monkeypatch.setattr(compression, "OpenAIChat", lambda *a, **kw: ScriptedChat(summarize))
-    prepared, cost = compression.prepare(originals, "url", "test", True, cache)
-    assert len(inputs) == len(originals) == cost["calls"]
-    assert cost["total_tokens"] == len(originals) * 310
-    assert all(e.summary is None for e in originals)
-    assert all(e.question in msg for e, msg in zip(originals, inputs))
-    short = render_system(prepared, submit=True, compressed=True)
-    assert short == json.loads(cache.read_text())["preview"]
-    assert len(short) < len(render_system(originals, submit=True))
-    for example in originals:
-        assert example.question in short
-        assert " -> ".join(s.tool for s in example.steps) in short
-        assert 'submit_answer: {"answer":"' + example.answer + '"}' in short
-    for hybrid in [True, False]:
+    compressor = ScriptedChat(summarize)
+    for question, hybrid in [("How many events?", True), ("Which was first?", True),
+                             ("Which was first?", False)]:
         seen = []
-        result = run_agent("unseen evaluation question", class_svt if hybrid else None,
+        result = run_agent(question, class_svt if hybrid else None,
                            _answer_immediately(seen), frames=FakeVideo(), verifier=_vision(),
-                           examples=prepared, examples_format="compressed")
-        assert result.examples_used == (len(originals) if hybrid else 1)
+                           examples=originals, examples_format="compressed", compressor=compressor,
+                           allow_crops=False)
+        expected = originals if hybrid else originals[-1:]
+        assert inputs[-1]["target_question"] == question
+        assert '"crop"' not in inputs[-1]["worked_examples"]
+        assert result.example_questions == [e.question for e in expected]
         assert result.selection_route == "compressed"
-        assert "image_budget" not in seen[0][0]["content"]
-        assert "compressor" not in result.cost["summary"]
+        system = seen[0][0]["content"]
+        assert ("Emphasize counting." in system) == ("many" in question)
+        assert "image_budget" not in system
+        for i, example in enumerate(expected, 1):
+            assert example.question in system
+            assert " -> ".join(s.tool for s in example.steps) in system
+            assert f"Evidence {i}.\nAnswer: {example.answer}" in system
         if not hybrid:
-            assert "query_svt" not in seen[0][0]["content"]
-    assert compression.prepare(originals, "url", "test", True, cache, resume=True) == (prepared, cost)
-    assert len(inputs) == len(originals)
-    with pytest.raises(ValueError, match="incompatible"):
-        compression.prepare(originals[::-1], "url", "test", True, cache)
-    with pytest.raises(ValueError, match="incompatible"):
-        compression.prepare(originals, "url", "test", False, cache)
-    cache.unlink()
-    with pytest.raises(ValueError, match="lack"):
-        compression.prepare(originals, "url", "test", True, cache, resume=True)
+            assert "query_svt" not in system and "query_svt" not in inputs[-1]["worked_examples"]
+        metrics = compact_metrics(result, "done", 1.0)
+        profile = token_profile(result.to_json())
+        assert metrics["llm_calls"] == 2 and metrics["llm_latency_s"] == 0.5
+        assert profile["compressor_tokens"] == 310 and profile["visual_tokens"] == 0
+        assert metrics["total_tokens"] == profile["planner_tokens"] + 310
+        parts = components(*split_calls(result.to_json(), metrics), 1)
+        assert parts["compressor_input"] == 300 and parts["compressor_output"] == 10
+        assert sum(parts[k] for k in PARTS) == metrics["total_tokens"]
+    assert len(inputs) == 3 and all(e.summary is None for e in originals)
 
 
-def test_compression_validates_and_accounts_for_retry(tmp_path, monkeypatch):
-    from svt_agent import compression
+@pytest.mark.parametrize("bad", [
+    "invalid", "{}", '{"1":"one","1":"two"}', '{"1":"a","2":"b"}',
+    '{"1":"crop the hand"}', '{"1":"query_svt result"}', '{"1":null}', '{"1":""}',
+])
+def test_compression_falls_back_to_full_transcript(bad):
+    seen = []
+    result = run_agent("What happened?", None, _answer_immediately(seen), frames=FakeVideo(),
+                       verifier=_vision(), examples=load_examples(), examples_format="compressed",
+                       compressor=ScriptedChat([Reply(bad)]), allow_crops=False)
+    assert result.selection_route == "fallback_invalid"
+    assert result.examples_used == 1 and result.cost["summary"]["compressor"]["calls"] == 1
+    assert "image_budget" in seen[0][0]["content"]
 
-    example = load_examples()[:1]
-    cache = tmp_path / "compression.json"
-    replies = [Reply("Use a tight crop."), Reply("A frame confirms the glass was put down.")]
-    monkeypatch.setattr(compression, "OpenAIChat", lambda *a, **kw: ScriptedChat(replies))
-    prepared, cost = compression.prepare(example, "url", "test", False, cache)
-    assert prepared[0].summary == replies[1].content
-    assert "crop" not in prepared[0].steps[1].args
-    assert cost["calls"] == 2
-    cache.unlink()
-    replies[:] = [Reply(""), Reply("truncated", finish_reason="length")]
-    with pytest.raises(ValueError, match="could not compress"):
-        compression.prepare(example, "url", "test", True, cache)
-    assert not cache.exists()
+
+def test_compression_skip_and_timeout():
+    from svt_agent.compression import compress
+
+    def timeout(messages, tools):
+        raise TimeoutError()
+
+    cost = CostLog()
+    examples = load_examples()
+    assert compress("q", [], None, cost, True) == ([], "empty")
+    assert compress("q", examples, ScriptedChat(timeout), cost, True) == (
+        examples, "fallback_TimeoutError")
+    assert not cost.calls
 
 
 def test_compression_is_independent_of_selection():
@@ -419,15 +432,19 @@ def test_compression_evaluation_and_resume(class_svt, tmp_path, monkeypatch):
         return Reply(None, [ToolCall("test", "submit_answer", '{"answer":"yes"}')])
 
     monkeypatch.setattr(ev, "OpenAIChat", lambda *a, **kw: ScriptedChat(answer))
-    replies = [Reply("Inspection confirmed the action.", prompt_tokens=120, completion_tokens=10)
-               for _ in load_examples()]
+    replies = [Reply(json.dumps({str(i): "Saw evidence." for i in range(1, n + 1)}),
+                     prompt_tokens=120, completion_tokens=10) for n in (6, 1)]
     compressor = ScriptedChat(replies)
-    monkeypatch.setattr(compression, "OpenAIChat", lambda *a, **kw: compressor)
+    monkeypatch.setattr(compression, "make_compressor", lambda *a: compressor)
     args = ["--examples", str(DEFAULT_EXAMPLES), "--examples-format", "compressed",
             "--model", "test", "--out-dir", str(tmp_path)]
     for _ in range(2):
         summary = ev.main(args)
-        assert summary["example_compression"]["total_tokens"] == 130 * len(replies)
-        assert summary["svt"]["llm_calls"] == 1
+        assert summary["config"]["example_compression"] == "question_conditioned_v1"
+        assert summary["svt"]["llm_calls"] == summary["video_only"]["llm_calls"] == 2
+        assert not (tmp_path / "compression.json").exists()
         row = json.loads((tmp_path / "per_question.jsonl").read_text())
         assert row["svt"]["examples_used"] == 6 and row["video_only"]["examples_used"] == 1
+        assert row["svt"]["selection_route"] == row["video_only"]["selection_route"] == "compressed"
+        assert 'submit_answer: {"answer":"2"}' in json.loads(
+            (tmp_path / "traces/X-1.svt.json").read_text())["messages"][0]["content"]

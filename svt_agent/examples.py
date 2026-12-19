@@ -3,7 +3,7 @@
 An example is a question, the tool calls that answer it with their results, and the final
 answer. Examples are stored as JSON (see ``examples.json``) and rendered in one of four ways:
 
-  compressed : original questions, tool sequences and answers with short evidence summaries
+  compressed : original questions, tool sequences and answers with question-specific evidence summaries
   system : text transcripts appended to the system prompt
   meta   : system transcripts with strategy selection and recovery examples
   chat   : earlier conversation turns with real tool calls and tool results

@@ -358,6 +358,7 @@ def run_mode(
     max_examples: int | None = None,
     dynamic_examples: bool = False,
     example_selector=None,
+    compressor=None,
 ) -> tuple[dict[str, Any], AgentResult | None]:
     started = time.monotonic()
     try:
@@ -382,6 +383,7 @@ def run_mode(
             max_examples=max_examples,
             dynamic_examples=dynamic_examples,
             example_selector=example_selector,
+            compressor=compressor,
         )
         return compact_metrics(result, gold, time.monotonic() - started), result
     except Exception as error:  # one failed sample must not stop a long benchmark
@@ -739,6 +741,8 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         config["example_selection"] = "dynamic_v1"
     elif args.example_selector:
         config["example_selection"] = f"{args.example_selector}_v1"
+    if args.examples_format == "compressed":
+        config["example_compression"] = "question_conditioned_v1"
     manifest_path = args.out_dir / "manifest.json"
     if manifest_path.exists() and json.loads(manifest_path.read_text()) != config:
         raise ValueError(
@@ -784,12 +788,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     svt_prompt = read_prompt(args.svt_system_prompt)
     examples = load_examples(args.examples) if args.examples is not None else None
     video_prompt = read_prompt(args.video_system_prompt)
-    setup_cost = None
-    if args.examples_format == "compressed":
-        examples, setup_cost = compression.prepare(
-            examples, args.base_url, args.model, not args.no_crops,
-            cache=args.out_dir / "compression.json", resume=bool(records))
-        print("One-time demonstration compression", json.dumps(setup_cost))
+    compressor = compression.make_compressor(args.examples_format, args.base_url, args.model)
 
     print(
         f"Eligible videos: {len(available)} | selected: {len(selected)} | "
@@ -844,6 +843,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                 max_examples=args.max_examples,
                 dynamic_examples=args.dynamic_examples,
                 example_selector=selector,
+                compressor=compressor,
             )
             svt_metrics, svt_result = run_mode(
                 "svt", system_prompt=svt_prompt, **common
@@ -905,8 +905,6 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
             writer.writeheader()
             writer.writerows(csv_rows)
     summary = summarize(records, config, time.monotonic() - started)
-    if setup_cost is not None:
-        summary["example_compression"] = setup_cost
     (args.out_dir / "summary.json").write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary, indent=2))
     if wandb_progress is not None:

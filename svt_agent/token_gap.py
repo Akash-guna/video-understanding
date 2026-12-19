@@ -22,6 +22,8 @@ PARTS = {
     "extra_output": "Unmatched planner completions",
     "selector_input": "Example selector prompts",
     "selector_output": "Example selector completions",
+    "compressor_input": "Example compressor prompts",
+    "compressor_output": "Example compressor completions",
     "other_input": "Remaining prompts (may include images)",
     "other_output": "Remaining completions",
 }
@@ -48,7 +50,8 @@ def split_calls(trace, metrics):
 def components(planner, other, matched):
     initial = planner[0]["prompt_tokens"]
     selector = [c for c in other if c["role"] == "selector"]
-    other = [c for c in other if c["role"] != "selector"]
+    compressor = [c for c in other if c["role"] == "compressor"]
+    other = [c for c in other if c["role"] not in ("selector", "compressor")]
     return {
         "initial": initial,
         "repeated": initial * (matched - 1),
@@ -58,6 +61,8 @@ def components(planner, other, matched):
         "extra_output": sum(c["completion_tokens"] for c in planner[matched:]),
         "selector_input": sum(c["prompt_tokens"] for c in selector),
         "selector_output": sum(c["completion_tokens"] for c in selector),
+        "compressor_input": sum(c["prompt_tokens"] for c in compressor),
+        "compressor_output": sum(c["completion_tokens"] for c in compressor),
         "other_input": sum(c["prompt_tokens"] for c in other),
         "other_output": sum(c["completion_tokens"] for c in other),
     }
@@ -107,7 +112,7 @@ def paired(run):
         row.update({key: svt[key] - video[key] for key in PARTS})
         row["gap"] = sum(row[k] for k in PARTS)
         row["completion_gap"] = (row["output"] + row["extra_output"] + row["selector_output"]
-                                 + row["other_output"])
+                                 + row["compressor_output"] + row["other_output"])
         row["prompt_gap"] = row["gap"] - row["completion_gap"]
         counts = [[c.get("reasoning_tokens") for c in p] for p, _ in sides]
         row["planner_reasoning_gap"] = (

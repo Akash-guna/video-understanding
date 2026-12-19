@@ -197,7 +197,8 @@ def token_profile(trace: dict) -> dict:
     calls = (trace.get("cost") or {}).get("calls") or []
     planner = [c for c in calls if c.get("role") == "planner"]
     selector = [c for c in calls if c.get("role") == "selector"]
-    visual = [c for c in calls if c.get("role") not in ("planner", "selector")]
+    compressor = [c for c in calls if c.get("role") == "compressor"]
+    visual = [c for c in calls if c.get("role") not in ("planner", "selector", "compressor")]
     tokens = lambda cs: sum(c.get("prompt_tokens", 0) + c.get("completion_tokens", 0)  # noqa: E731
                             for c in cs)
     return {
@@ -205,6 +206,7 @@ def token_profile(trace: dict) -> dict:
         "planner_tokens": tokens(planner),
         "visual_tokens": tokens(visual),
         "selector_tokens": tokens(selector),
+        "compressor_tokens": tokens(compressor),
         "total_tokens": tokens(calls),
         "first_prompt": planner[0].get("prompt_tokens", 0) if planner else 0,
         "last_prompt": planner[-1].get("prompt_tokens", 0) if planner else 0,
@@ -316,6 +318,7 @@ def report(run: dict, result: dict, show_questions: bool) -> str:
         ("  first-call prompt", lambda m: f"{m['tokens'].get('first_prompt', 0):,.0f}"),
         ("  last-call prompt", lambda m: f"{m['tokens'].get('last_prompt', 0):,.0f}"),
         ("selector tokens", lambda m: f"{m['tokens'].get('selector_tokens', 0):,.0f}"),
+        ("compressor tokens", lambda m: f"{m['tokens'].get('compressor_tokens', 0):,.0f}"),
         ("inspector tokens", lambda m: f"{m['tokens'].get('visual_tokens', 0):,.0f}"),
         ("images", lambda m: f"{m['images']:.1f}"),
         ("repeated identical calls", lambda m: str(m["repeats"])),

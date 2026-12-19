@@ -363,7 +363,7 @@ The components partition the gap exactly before rounding.
   reference. A schema removal can make this negative.
 - Count generated output separately. All input and output beyond M enter
   the unmatched rows, including any accumulated history in those prompts.
-- Example selector inputs and outputs have their own rows. The final two rows
+- Example selector and compressor inputs and outputs have their own rows. The final two rows
   cover the remaining calls outside the planner.
 
 The action breakdown partitions matched growth. If the prompt grows by 100
@@ -467,14 +467,16 @@ for individual decisions. For either Python CLI, pass
 `--examples svt_agent/examples.json --example-selector hybrid` or use
 `--example-selector llm` in place of `--example-selector hybrid`.
 
-### Compress all compatible demonstrations
+### Compress demonstrations for each question
 
-Compare full system transcripts with one short LLM-generated evidence summary
-per demonstration. The renderer copies the original question, ordered tool
-names (including repeats), and final answer. It omits the detailed arguments
-and tool results. This tests whether retaining strategy coverage compensates
-for losing exact tool syntax. A shorter example in characters may still cost
-more tokens, so check the measured planner input counts.
+The `compressed` variant sends the current question and every compatible
+demonstration in one request to the served planner model before the first
+planning turn. Each mode runs independently. The model sees no target answer,
+answer vocabulary, video frames or evaluation metadata. It is asked to keep
+more detail for relevant examples and condense the others to short clauses.
+The renderer keeps each original question, ordered tool names and final answer.
+It replaces detailed arguments and results with the generated evidence summary.
+Each question gets fresh summaries, reused only within that planner conversation.
 
 ```bash
 mkdir -p logs
@@ -484,24 +486,25 @@ MODEL_KEY=qwen35-4b MAX_VIDEOS=100 QUESTIONS_PER_VIDEO=1 SEED=42 THINKING=off \
   sbatch --time=06:00:00 hpc/eval_agqa.slurm
 ```
 
-Use one writer per variant directory. The existing full-example evaluation
-resumes when its manifest matches. The compressor uses the served model with
-thinking off and temperature zero before the first question. It sees one
-worked demonstration per call. Invalid or oversized output gets one retry.
-The AGQA run caches the generated sentences for both modes and subsequent
-resumes. Only tool-compatible examples are shown in each mode.
+Use one writer per variant directory. Existing compatible runs resume.
+If this directory already contains a static compression run, set a fresh
+`OUT_ROOT` for both variants. The manifest distinguishes question-conditioned
+compression from the earlier cached version.
 
 ```bash
 run=results/agqa_meta/qwen35-4b_v100x1_s42_think-off
 cat "$run/examples-compressed.md"
-python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["preview"])' "$run/compressed/compression.json"
 python3 svt_agent/token_gap.py "$run/compressed"
+python3 svt_agent/analyze_agqa.py "$run/examples" "$run/compressed"
 ```
 
-Review the preview for factual errors against `svt_agent/examples.json`.
-The automatic checks validate formatting and length only. Setup tokens and
-latency are recorded in `summary.json` under `example_compression`. Both modes
-share this setup. To estimate average cost for one deployment, add setup
-tokens divided by its total question count to the measured mean for that mode.
-A standalone `svt_agent.run` call with `--examples svt_agent/examples.json
---examples-format compressed` prepares the library afresh for that invocation.
+Compression uses temperature zero, thinking off and a 512-token output limit.
+Its input and output tokens and model latency count toward each question's
+totals. The extra call does not use a planner step. Invalid, incomplete or
+truncated output and request errors fall back to the full transcripts.
+The comparison table reports fallback counts and mean compressor tokens.
+A timeout contributes to wall time but has no reported token usage. The
+system prompt in each trace shows the actual summaries. Review these for
+factual consistency, since the validation checks structure and length only.
+The same mode is available in both CLIs with
+`--examples svt_agent/examples.json --examples-format compressed`.

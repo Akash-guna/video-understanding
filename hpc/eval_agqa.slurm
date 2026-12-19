@@ -120,8 +120,8 @@ if {"hybrid", "llm", "compressed"} & runs.keys():
     valid = ids - {r["question_id"] for records in runs.values() for r in records
                    if r["svt"].get("error") or r["video_only"].get("error")}
     table.extend(["", f"### Shared error-free questions ({len(valid)} of {len(ids)})", "",
-                  "| Variant | Mode | Accuracy | Mean tokens | Selector replies | Fallbacks | Mean selector tokens |",
-                  "|---|---|---:|---:|---:|---:|---:|"])
+                  "| Variant | Mode | Accuracy | Mean tokens | Selector replies | Compressor replies | Fallbacks | Mean selector tokens | Mean compressor tokens |",
+                  "|---|---|---:|---:|---:|---:|---:|---:|---:|"])
     for variant, records in runs.items():
         for mode in ("svt", "video_only"):
             group = [r[mode] for r in records if r["question_id"] in valid]
@@ -130,16 +130,15 @@ if {"hybrid", "llm", "compressed"} & runs.keys():
             costs = [m.get("by_role", {}).get("selector", {}) for m in group]
             replies = sum(c.get("calls", 0) for c in costs)
             tokens = sum(c.get("prompt_tokens", 0) + c.get("completion_tokens", 0) for c in costs)
+            compression = [m.get("by_role", {}).get("compressor", {}) for m in group]
+            compressed = sum(c.get("calls", 0) for c in compression)
+            overhead = sum(c.get("prompt_tokens", 0) + c.get("completion_tokens", 0) for c in compression)
             fallbacks = sum(m.get("selection_route", "").startswith("fallback") for m in group)
             accuracy = sum(m["correct"] for m in group) / len(group)
             total = sum(m["total_tokens"] for m in group) / len(group)
             table.append(f"| {variant} | {mode} | {accuracy:.1%} | {total:,.0f} | "
-                         f"{replies} | {fallbacks} | {tokens / len(group):,.1f} |")
-if "compressed" in runs:
-    cost = json.loads((report.parent / "compressed" / "summary.json").read_text())["example_compression"]
-    table.extend(["", f"One-time compression used {cost['total_tokens']:,} tokens in "
-                  f"{cost['calls']} calls ({cost['latency_s']:.2f} s). "
-                  "Question means exclude this shared setup cost."])
+                         f"{replies} | {compressed} | {fallbacks} | {tokens / len(group):,.1f} | "
+                         f"{overhead / len(group):,.1f} |")
 report.write_text("\n".join(table) + "\n")
 print("Comparison written to", report)
 widths = [max(len(str(r[i])) for r in rows) for i in range(len(rows[0]))]

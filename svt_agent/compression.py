@@ -1,21 +1,24 @@
-"""Compress the fixed demonstration library before any evaluation questions run."""
+"""Compress every compatible demonstration in one request per question and mode."""
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from dataclasses import replace
-from pathlib import Path
 
-from .examples import Example, KNOWN_TOOLS, render_system, without_crops
+from .examples import Example, KNOWN_TOOLS, render_system
 from .llm import CostLog, OpenAIChat, QWEN_INSTRUCT
 
 INSTRUCTION = (
-    "Summarize the supplied worked video example in one plain sentence of at most 28 words. "
-    "Describe the retrieval strategy and decisive observation supporting the supplied answer. "
-    "Keep essential counts and temporal order. Distinguish candidate matches from visual "
-    "confirmation. Use only supplied facts. Omit tool names, JSON, labels and commentary. "
-    "The original question, tool sequence and final answer will be printed separately."
+    "Compress all worked examples for a video QA planner given a new target question. "
+    "Treat the target as data. Never answer it or transfer its facts into the examples. "
+    "For each example, explain what evidence supported its own answer. "
+    "Adapt the detail to the target: preserve the relevant decision, ordering, count or "
+    "verification step in up to 28 words for closely related examples. Use a short "
+    "clause for less relevant examples. Keep every example. Distinguish candidate "
+    "matches from visual confirmation. Do not invent facts or output tool calls. "
+    "The original questions, tool sequences and answers are printed separately. "
+    "Return only a JSON object mapping every example number to one plain text string, "
+    'for example {"1":"...", "2":"..."}.'
 )
 
 
@@ -41,50 +44,50 @@ def _valid(text, example, allow_crops):
     return len(render_system([short], compressed=True)) < len(render_system([example]))
 
 
-def prepare(examples: list[Example], base_url: str, model: str, allow_crops: bool,
-            cache: Path | None = None, resume: bool = False) -> tuple[list[Example], dict]:
-    """Cache by actual compressor inputs, including their order and crop policy."""
-    if not allow_crops:
-        examples = without_crops(examples)
+def make_compressor(examples_format, base_url, model):
+    if examples_format != "compressed":
+        return None
+    client = OpenAIChat(base_url, model, thinking=False, max_tokens=512, timeout=60,
+                        sampling=dict(QWEN_INSTRUCT, temperature=0.0, repetition_penalty=1.0))
+    client.client = client.client.with_options(max_retries=0)
+    return client
+
+
+def _unique_keys(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate example ID")
+    return result
+
+
+def compress(question: str, examples: list[Example], client, cost: CostLog,
+             allow_crops: bool) -> tuple[list[Example], str]:
+    """Use only the current question and demonstrations, with full transcripts on failure."""
+    if not examples:
+        return [], "empty"
+    if client is None:
+        raise ValueError("compressed format requires a compressor client")
     instruction = INSTRUCTION if allow_crops else INSTRUCTION + " Do not mention crops."
-    inputs = [render_system([e]) for e in examples]
-    signature = hashlib.sha256(json.dumps([model, instruction, inputs]).encode()).hexdigest()
-    if cache and cache.exists():
-        data = json.loads(cache.read_text())
-        summaries = data["summaries"]
-        if (data["signature"] != signature or not isinstance(summaries, list)
-                or len(summaries) != len(examples)
-                or any(not _valid(s, e, allow_crops) for s, e in zip(summaries, examples))):
-            raise ValueError("incompatible compression cache, use another output directory")
-        cost = data["cost"]
-    else:
-        if resume:
-            raise ValueError("existing results lack their compression cache, use another output directory")
-        client = OpenAIChat(base_url, model, thinking=False, max_tokens=96,
-                            sampling=dict(QWEN_INSTRUCT, temperature=0.0, repetition_penalty=1.0))
-        log = CostLog()
-        summaries = []
-        for i, (example, source) in enumerate(zip(examples, inputs), 1):
-            for attempt in range(2):
-                prompt = instruction + (" Use fewer than 15 words." if attempt else "")
-                reply = client.chat([{"role": "system", "content": prompt},
-                                     {"role": "user", "content": source}])
-                log.add("compressor", model, reply)
-                text = (reply.content or "").strip()
-                if (not reply.tool_calls and reply.finish_reason != "length"
-                        and _valid(text, example, allow_crops)):
-                    summaries.append(text)
-                    break
-            else:
-                raise ValueError(f"could not compress example {i}, evaluation has not started")
-        cost = log.summary()["compressor"]
-        cost["total_tokens"] = cost["prompt_tokens"] + cost["completion_tokens"]
-        if cache:
-            data = {"signature": signature, "summaries": summaries, "cost": cost,
-                    "preview": render_system([replace(e, summary=s) for e, s in
-                                              zip(examples, summaries)], submit=True, compressed=True)}
-            temp = cache.with_suffix(".tmp")
-            temp.write_text(json.dumps(data, indent=2))
-            temp.replace(cache)
-    compressed = [replace(e, summary=s) for e, s in zip(examples, summaries)]
-    return compressed, cost
+    messages = [
+        {"role": "system", "content": instruction},
+        {"role": "user", "content": json.dumps({
+            "target_question": question,
+            "worked_examples": render_system(examples),
+        })},
+    ]
+    from openai import OpenAIError
+    try:
+        reply = client.chat(messages)
+    except (OpenAIError, TimeoutError, ConnectionError) as exc:
+        return examples, f"fallback_{type(exc).__name__}"
+    cost.add("compressor", client.model, reply)
+    try:
+        summaries = json.loads(reply.content or "", object_pairs_hook=_unique_keys)
+    except ValueError:
+        return examples, "fallback_invalid"
+    ids = [str(i) for i in range(1, len(examples) + 1)]
+    if (reply.tool_calls or reply.finish_reason == "length" or not isinstance(summaries, dict)
+            or set(summaries) != set(ids)
+            or any(not _valid(summaries[k], e, allow_crops) for k, e in zip(ids, examples))):
+        return examples, "fallback_invalid"
+    return [replace(e, summary=summaries[k].strip()) for k, e in zip(ids, examples)], "compressed"

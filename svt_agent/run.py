@@ -137,9 +137,6 @@ def main(argv=None):
                              reasoning_effort=a.thinking if think else None)
         verifier = OpenAIChat(a.verifier_base_url or a.base_url, a.verifier_model or a.model,
                               thinking=False, max_tokens=256)
-    if a.examples_format == "compressed":
-        examples, setup_cost = compression.prepare(examples, a.base_url, a.model, not a.no_crops)
-        print("COMPRESSION:", json.dumps(setup_cost))
     res = run_agent(a.question, svt, planner, verifier=verifier, frames=frames,
                     prompt_variant=a.prompt, verify=not a.no_verify, max_steps=a.max_steps,
                     frames_per_clip=a.frames_per_clip, crop_side=a.crop_side,
@@ -147,9 +144,10 @@ def main(argv=None):
                     max_images_sent=a.max_images_sent, examples=examples,
                     examples_format=a.examples_format, max_examples=a.max_examples,
                     dynamic_examples=a.dynamic_examples,
+                    compressor=compression.make_compressor(a.examples_format, a.base_url, a.model),
                     example_selector=make_selector(a.example_selector, a.base_url, a.model))
-    if a.example_selector:
-        print("Selected via", res.selection_route, res.example_questions)
+    if a.example_selector or a.examples_format == "compressed":
+        print("Demonstrations:", res.selection_route, res.example_questions)
     print("ANSWER:", res.answer)
     print("STOP:", res.stop_reason, "| steps:", res.steps)
     for q in res.queries:

@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass, field
 
 from . import examples as ex
+from .compression import compress
 from .example_selector import ExampleSelector
 from .frames import FrameSource
 from .llm import CostLog
@@ -49,7 +50,8 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
               examples_format: str = "system",
               max_examples: int | None = None,
               dynamic_examples: bool = False,
-              example_selector: ExampleSelector | None = None) -> AgentResult:
+              example_selector: ExampleSelector | None = None,
+              compressor=None) -> AgentResult:
     cost = CostLog()
     tb = ToolBox(svt, cost, frames=frames, verifier=verifier, enable_verify=verify,
                  frames_per_clip=frames_per_clip, crop_side=crop_side,
@@ -90,7 +92,7 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
     if examples_format == "compressed" and (
             dynamic_examples or example_selector is not None or max_examples is not None):
         raise ValueError("compressed format requires all compatible examples")
-    route = "compressed" if examples_format == "compressed" else "static"
+    route = "static"
     if example_selector is not None:
         if dynamic_examples:
             raise ValueError("choose only one example selection policy")
@@ -103,11 +105,13 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
         shown = ex.usable(examples or [], available, max_examples)
     if not allow_crops:
         shown = ex.without_crops(shown)
+    if examples_format == "compressed":
+        shown, route = compress(question, shown, compressor, cost, allow_crops)
     demo: list[dict] = []
     if shown and examples_format in ("system", "meta", "compressed"):
         system += "\n\n" + ex.render_system(
             shown, submit=bool(answer_choices), meta=examples_format == "meta",
-            compressed=examples_format == "compressed")
+            compressed=route == "compressed")
     elif shown:
         system += "\n\n" + ex.CHAT_NOTE
         demo = ex.render_chat(shown, submit=bool(answer_choices))

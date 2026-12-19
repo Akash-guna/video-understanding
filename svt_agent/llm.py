@@ -117,7 +117,8 @@ class OpenAIChat:
         self.sampling = dict(sampling or (QWEN_THINKING if thinking else QWEN_INSTRUCT))
         self.extra_body = extra_body or {}
 
-    def chat(self, messages: list[dict], tools: list[dict] | None = None) -> Reply:
+    def chat(self, messages: list[dict], tools: list[dict] | None = None, *,
+             response_format: dict | None = None) -> Reply:
         s = dict(self.sampling)
         extra = {"top_k": s.pop("top_k"), "min_p": s.pop("min_p"),
                  "repetition_penalty": s.pop("repetition_penalty"),
@@ -125,6 +126,8 @@ class OpenAIChat:
         extra.update(self.extra_body)
         kw = dict(model=self.model, messages=messages, max_tokens=self.max_tokens,
                   extra_body=extra, **s)
+        if response_format is not None:
+            kw["response_format"] = response_format
         if tools:
             kw["tools"] = tools
             kw["tool_choice"] = "auto"
@@ -155,7 +158,8 @@ class ScriptedChat:
                  model: str = "scripted"):
         self.script, self.model, self._i = script, model, 0
 
-    def chat(self, messages: list[dict], tools: list[dict] | None = None) -> Reply:
+    def chat(self, messages: list[dict], tools: list[dict] | None = None, *,
+             response_format: dict | None = None) -> Reply:
         if callable(self.script):
             r = self.script(messages, tools)
         else:

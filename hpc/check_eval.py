@@ -101,6 +101,7 @@ def inspect_variant(folder):
     bad = []
     errors = Counter()
     routes = Counter()
+    accepted, requested, rejections = Counter(), Counter(), Counter()
     correct = Counter()
     modes = ("svt", "video_only")
     with path.open("rb") as stream:
@@ -120,6 +121,9 @@ def inspect_variant(folder):
             for mode in modes:
                 metrics = row[mode]
                 correct[mode] += int(bool(metrics["correct"]))
+                accepted[mode] += metrics.get("compression_accepted", 0)
+                requested[mode] += metrics.get("compression_requested", 0)
+                rejections.update(metrics.get("compression_rejections", {}).values())
                 if metrics.get("error"):
                     errors[(mode, str(metrics["error"])[:180])] += 1
                 if mode == "svt" and metrics.get("selection_route"):
@@ -140,6 +144,11 @@ def inspect_variant(folder):
         print(f"  {mode} error ({n}x) {message}")
     if routes:
         print("  SVT routes " + ", ".join(f"{k} {v}" for k, v in routes.items()))
+    for mode in modes:
+        if requested[mode]:
+            print(f"  {mode} accepted summaries {accepted[mode]}/{requested[mode]}")
+    if rejections:
+        print("  Compression rejections " + ", ".join(f"{k} {v}" for k, v in rejections.most_common()))
     summary = folder / "summary.json"
     if not summary.is_file():
         print("  No final summary yet")

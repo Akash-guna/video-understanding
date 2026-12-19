@@ -281,6 +281,9 @@ def compact_metrics(result: AgentResult, gold: Any, wall_s: float) -> dict[str, 
         "stop": result.stop_reason,
         "steps": result.steps,
         "selection_route": result.selection_route,
+        "compression_accepted": len(result.compression_info.get("accepted_ids", [])),
+        "compression_requested": result.compression_info.get("requested", 0),
+        "compression_rejections": result.compression_info.get("rejections", {}),
         "examples_used": result.examples_used,
         "llm_calls": summary.get("llm_calls", 0),
         "tool_errors": summary.get("tool_errors", 0),
@@ -425,7 +428,7 @@ def flatten_csv(record: dict[str, Any]) -> dict[str, Any]:
     for mode in ("svt", "video_only"):
         metrics = record[mode]
         for key in (
-            "selection_route", "examples_used",
+            "selection_route", "examples_used", "compression_accepted", "compression_requested",
             "raw_answer", "predicted_answer", "correct", "exact_match",
             "legacy_relaxed_match", "stop", "steps", "llm_calls",
             "tool_errors", "svt_calls", "prompt_tokens", "completion_tokens", "total_tokens",
@@ -598,6 +601,16 @@ def summarize(records: list[dict[str, Any]], config: dict[str, Any], wall_s: flo
     return {
         "config": config,
         "questions_completed": len(records),
+        "compression_stats": {
+            mode: {
+                "accepted": sum(r[mode].get("compression_accepted", 0) for r in records),
+                "requested": sum(r[mode].get("compression_requested", 0) for r in records),
+                "rejection_reasons": dict(Counter(
+                    reason for r in records
+                    for reason in r[mode].get("compression_rejections", {}).values()
+                )),
+            } for mode in ("svt", "video_only")
+        },
         "videos_completed": len({record["video_id"] for record in records}),
         "svt": {
             **{
@@ -710,6 +723,7 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         # carry steps_left, empty SVT results say so, the forced answer gets one retry.
         # Bumped so results from an older protocol are never resumed into a newer one.
         "answer_protocol": "training_vocabulary_submit_answer_v4",
+        "crop_error_handling": "retry_unknown_entity_v1",
         "question_file": str(args.question_file.resolve()),
         "train_question_file": str(args.train_question_file.resolve()),
         "answer_vocab_file": str(args.answer_vocab_file.resolve()),
@@ -742,9 +756,9 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     elif args.example_selector:
         config["example_selection"] = f"{args.example_selector}_v1"
     if args.examples_format == "compressed":
-        config["example_compression"] = "question_conditioned_v1"
+        config["example_compression"] = "question_conditioned_v2"
     elif args.examples_format == "guided":
-        config["example_compression"] = "guided_top_two_v1"
+        config["example_compression"] = "guided_top_two_v2"
     manifest_path = args.out_dir / "manifest.json"
     if manifest_path.exists() and json.loads(manifest_path.read_text()) != config:
         raise ValueError(

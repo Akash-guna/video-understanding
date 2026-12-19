@@ -444,7 +444,7 @@ def test_compression_evaluation_and_resume(class_svt, tmp_path, monkeypatch, fmt
             "--model", "test", "--out-dir", str(tmp_path)]
     for _ in range(2):
         summary = ev.main(args)
-        version = "guided_top_two_v1" if fmt == "guided" else "question_conditioned_v1"
+        version = "guided_top_two_v2" if fmt == "guided" else "question_conditioned_v2"
         assert summary["config"]["example_compression"] == version
         assert summary["svt"]["llm_calls"] == 2
         assert summary["video_only"]["llm_calls"] == (1 if fmt == "guided" else 2)
@@ -534,3 +534,82 @@ def test_guided_two_candidates_can_reverse_the_order():
     replies = ScriptedChat([Reply('{"full":[2,1],"summaries":{}}')])
     chosen, route = compress("What color?", examples, replies, CostLog(), True, guided=True)
     assert route == "guided" and chosen == examples[::-1]
+
+
+def test_partial_compression_keeps_usable_summaries_and_diagnostics(class_svt):
+    from svt_agent.eval_agqa import compact_metrics
+
+    seen = []
+    raw = ('{"1":"Verify the object near the wrist.\\nCheck the frame.",'
+           '"2":"The towel was white.", "3":null, "4":"One", "4":"Two",'
+           '"6":"They sweep in every sample."}')
+    result = run_agent("Which object?", class_svt, _answer_immediately(seen),
+                       frames=FakeVideo(), verifier=_vision(), examples=load_examples(),
+                       examples_format="compressed", compressor=ScriptedChat([Reply(raw)]))
+    assert result.selection_route == "fallback_partial"
+    assert result.compression_info["accepted_ids"] == [1, 2, 6]
+    assert result.to_json()["compression_info"]["raw_response"] == raw
+    prompt = seen[0][0]["content"]
+    assert "Verify the object near the wrist. Check the frame." in prompt
+    assert "Evidence: The towel was white." in prompt
+    assert "Evidence: They sweep in every sample." in prompt
+    assert prompt.count("image_budget") == 3
+    metrics = compact_metrics(result, "done", 0.2)
+    assert metrics["compression_accepted"] == 3 and metrics["compression_requested"] == 6
+    assert metrics["compression_rejections"] == {
+        "3": "not_string", "4": "duplicate_id", "5": "missing"}
+    assert "raw_response" not in json.dumps(metrics)
+
+
+@pytest.mark.parametrize("guided", [False, True])
+def test_schema_reaches_model_and_preserves_original_tool_ids(guided):
+    from types import SimpleNamespace as NS
+    from svt_agent.compression import compress, make_compressor
+
+    client = make_compressor("guided" if guided else "compressed", "http://localhost:8000/v1", "test")
+    examples = load_examples()
+    ids = [str(i) for i in range(1, len(examples)+1)]
+    summaries = {i: "Verify the visual evidence." for i in ids}
+    if guided:
+        summaries["2"] = summaries["6"] = ""
+        summaries["3"] = "Two of three candidates were visually confirmed."
+    raw = json.dumps({"full": [6, 2], "summaries": summaries} if guided else summaries)
+
+    def create(**kwargs):
+        fmt = kwargs["response_format"]
+        assert fmt["type"] == "json_schema" and fmt["json_schema"]["strict"]
+        schema = fmt["json_schema"]["schema"]
+        if guided:
+            assert schema["properties"]["full"]["items"]["enum"] == [1, 2, 3, 4, 5, 6]
+            schema = schema["properties"]["summaries"]
+        assert schema["required"] == ids and not schema["additionalProperties"]
+        message = NS(content=raw, tool_calls=[])
+        return NS(choices=[NS(message=message, finish_reason="stop")],
+                  usage=NS(prompt_tokens=120, completion_tokens=60))
+
+    client.client = NS(chat=NS(completions=NS(create=create)))
+    info = {}
+    chosen, route = compress("q", examples, client, CostLog(), True, guided=guided, diagnostics=info)
+    assert route == ("guided" if guided else "compressed")
+    assert len(info["accepted_ids"]) == info["requested"] == (4 if guided else 6)
+    if guided:
+        assert info["full_ids"] == [6, 2]
+        assert chosen[:2] == [examples[5], examples[1]]
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("inspect_frames", {"at": [2.0]}),
+    ("inspect_interval", {"range": [1, 2], "n": 1}),
+])
+@pytest.mark.parametrize("unknown", ["closet", ".*", "missing laptop"])
+def test_unknown_crop_class_is_recoverable(class_svt, tool, args, unknown):
+    cost = CostLog()
+    box = ToolBox(class_svt, cost, frames=FakeVideo(), verifier=_vision(), max_images_sent=1)
+    args["ask"] = "what happened?"
+    args["crop"] = {"entities": [unknown]}
+    bad = box.call(tool, json.dumps(args))
+    assert "unknown class" in bad["error"] and "omit crop" in bad["error"]
+    assert len(cost.tool_errors) == 1 and box.visual_images_sent == 0
+    del args["crop"]
+    assert "error" not in box.call(tool, json.dumps(args))
+    assert box.visual_images_sent == 1

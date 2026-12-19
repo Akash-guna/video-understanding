@@ -134,8 +134,8 @@ if {"hybrid", "llm", "compressed", "guided"} & runs.keys():
     valid = ids - {r["question_id"] for records in runs.values() for r in records
                    if r["svt"].get("error") or r["video_only"].get("error")}
     table.extend(["", f"### Shared error-free questions ({len(valid)} of {len(ids)})", "",
-                  "| Variant | Mode | Accuracy | Mean tokens | Selector replies | Compressor replies | Fallbacks | Mean selector tokens | Mean compressor tokens |",
-                  "|---|---|---:|---:|---:|---:|---:|---:|---:|"])
+                  "| Variant | Mode | Accuracy | Mean tokens | Selector replies | Compressor replies | Accepted summaries | Fallbacks | Mean selector tokens | Mean compressor tokens |",
+                  "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"])
     for variant, records in runs.items():
         for mode in ("svt", "video_only"):
             group = [r[mode] for r in records if r["question_id"] in valid]
@@ -147,11 +147,14 @@ if {"hybrid", "llm", "compressed", "guided"} & runs.keys():
             compression = [m.get("by_role", {}).get("compressor", {}) for m in group]
             compressed = sum(c.get("calls", 0) for c in compression)
             overhead = sum(c.get("prompt_tokens", 0) + c.get("completion_tokens", 0) for c in compression)
+            requested = sum(m.get("compression_requested", 0) for m in group)
+            accepted = sum(m.get("compression_accepted", 0) for m in group)
+            coverage = f"{accepted}/{requested}" if requested else "n/a"
             fallbacks = sum(m.get("selection_route", "").startswith("fallback") for m in group)
             accuracy = sum(m["correct"] for m in group) / len(group)
             total = sum(m["total_tokens"] for m in group) / len(group)
             table.append(f"| {variant} | {mode} | {accuracy:.1%} | {total:,.0f} | "
-                         f"{replies} | {compressed} | {fallbacks} | {tokens / len(group):,.1f} | "
+                         f"{replies} | {compressed} | {coverage} | {fallbacks} | {tokens / len(group):,.1f} | "
                          f"{overhead / len(group):,.1f} |")
 report.write_text("\n".join(table) + "\n")
 print("Comparison written to", report)

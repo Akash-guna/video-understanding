@@ -31,6 +31,7 @@ class AgentResult:
     selection_route: str = "static"
     example_questions: list[str] = field(default_factory=list)
     guided_templates: list[str] = field(default_factory=list)
+    compression_info: dict = field(default_factory=dict)
 
     def to_json(self, with_messages: bool = False) -> dict:
         d = {k: v for k, v in self.__dict__.items() if k != "messages"}
@@ -106,15 +107,16 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
         shown = ex.usable(examples or [], available, max_examples)
     if not allow_crops:
         shown = ex.without_crops(shown)
+    compression_info = {}
     guided = examples_format == "guided"
     if examples_format in compression.FORMATS:
         shown, route = compression.compress(question, shown, compressor, cost, allow_crops,
-                                            guided=guided)
+                                            guided=guided, diagnostics=compression_info)
     demo: list[dict] = []
     if shown and examples_format != "chat":
         system += "\n\n" + ex.render_system(
             shown, submit=bool(answer_choices), meta=examples_format == "meta",
-            compressed=route == "compressed", guided=guided)
+            compressed=route in ("compressed", "fallback_partial"), guided=guided)
     elif shown:
         system += "\n\n" + ex.CHAT_NOTE
         demo = ex.render_chat(shown, submit=bool(answer_choices))
@@ -197,6 +199,7 @@ def run_agent(question: str, svt: SVT | None, planner, *, verifier=None,
         raw_answer=raw_answer, examples_used=len(shown),
         example_questions=[e.question for e in shown], selection_route=route,
         guided_templates=[e.question for e in shown[:2]] if guided else [],
+        compression_info=compression_info,
     )
 
 

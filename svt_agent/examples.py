@@ -234,9 +234,7 @@ def render_system(examples: list[Example], submit: bool = False, *, meta: bool =
         lines = [title, f"Q: {example.question}"]
         if meta and example.note:
             lines.append(f"Strategy — {example.note}")
-        if compressed or (guided and number > 2):
-            if compressed and not example.summary:
-                raise ValueError("prepare compressed demonstrations before planning")
+        if (compressed and example.summary) or (guided and number > 2):
             lines.append("Tools: " + " -> ".join(s.tool for s in example.steps))
             if example.summary:
                 lines.append(("Summary: " if guided else "Evidence: ") + example.summary)

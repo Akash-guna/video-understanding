@@ -419,7 +419,10 @@ class ToolBox:
             if not isinstance(entities, list) or not entities or not all(
                     isinstance(entity, str) and entity for entity in entities):
                 raise ValueError("crop entities must be a non-empty string list")
-            entity_boxes = {entity: self.svt.boxes_for(entity) for entity in entities}
+            try:
+                entity_boxes = {entity: self.svt.boxes_for(entity) for entity in entities}
+            except KeyError as exc:
+                raise ValueError(f"{exc.args[0]} Retry with an exact entity name or omit crop.") from exc
         else:
             coordinates = spec["box"]
             if not isinstance(coordinates, list) or len(coordinates) != 4:

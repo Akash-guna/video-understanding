@@ -481,7 +481,7 @@ Each question gets fresh summaries, reused only within that planner conversation
 ```bash
 mkdir -p logs
 MODEL_KEY=qwen35-4b MAX_VIDEOS=100 QUESTIONS_PER_VIDEO=1 SEED=42 THINKING=off \
-  VARIANTS="examples compressed" OUT_ROOT=results/agqa_meta \
+  VARIANTS="examples compressed" OUT_ROOT=results/agqa_compression_v2 \
   EXTRA_ARGS="--max-steps 10 --max-images-sent 15" \
   sbatch --time=06:00:00 hpc/eval_agqa.slurm
 ```
@@ -492,7 +492,7 @@ If this directory already contains a static compression run, set a fresh
 compression from the earlier cached version.
 
 ```bash
-run=results/agqa_meta/qwen35-4b_v100x1_s42_think-off
+run=results/agqa_compression_v2/qwen35-4b_v100x1_s42_think-off
 cat "$run/examples-compressed.md"
 python3 svt_agent/token_gap.py "$run/compressed"
 python3 svt_agent/analyze_agqa.py "$run/examples" "$run/compressed"
@@ -500,9 +500,11 @@ python3 svt_agent/analyze_agqa.py "$run/examples" "$run/compressed"
 
 Compression uses temperature zero, thinking off and a 512-token output limit.
 Its input and output tokens and model latency count toward each question's
-totals. The extra call does not use a planner step. Invalid, incomplete or
-truncated output and request errors fall back to the full transcripts.
-The comparison table reports fallback counts and mean compressor tokens.
+totals. The extra call does not use a planner step. The model receives a JSON schema for the compatible example IDs.
+Each rejected summary keeps its original transcript while other valid
+summaries remain compressed. If the full response cannot be parsed or the
+request fails, the planner gets the original demonstrations. The comparison
+table reports accepted summaries, fallback questions and compressor tokens.
 A timeout contributes to wall time but has no reported token usage. The
 system prompt in each trace shows the actual summaries. Review these for
 factual consistency, since the validation checks structure and length only.
@@ -527,21 +529,36 @@ The traces record the full demonstration questions in rank order under
 `guided_templates`, along with the actual prompt and `selection_route`.
 The ranking and summarization call is charged to the compressor role.
 
-For comparison with the earlier question-conditioned compression experiment,
-use the same output root after any previous jobs finish writing there.
+For a fresh comparison of all three variants, run the following from the
+project root. The default output directory is separate from job 85064.
+
+```bash
+bash hpc/submit_compression.sh
+```
+
+The equivalent explicit submission follows.
 
 ```bash
 mkdir -p logs
 MODEL_KEY=qwen35-4b MAX_VIDEOS=100 QUESTIONS_PER_VIDEO=1 SEED=42 THINKING=off \
-  VARIANTS="examples compressed guided" OUT_ROOT=results/agqa_question_compression \
+  VARIANTS="examples compressed guided" OUT_ROOT=results/agqa_compression_v2 \
   EXTRA_ARGS="--max-steps 10 --max-images-sent 15" \
   sbatch --time=06:00:00 hpc/eval_agqa.slurm
 ```
 
+Run `python3 hpc/check_eval.py` during or after evaluation for rejection counts.
+Each saved trace has a `compression_info` field with the compressor response,
+original example IDs, finish reason and any validation issues. The per-question
+metrics omit the raw text. The summary reports accepted and requested counts
+and rejection reasons under `compression_stats`. The two full guided templates
+are excluded from the summary denominator. A response-level failure counts
+once even when it prevents several summaries. An unknown crop label now
+returns a tool error so the agent may retry with an exact label or full frame.
+
 After completion, read the comparison and paired token breakdown.
 
 ```bash
-run=results/agqa_question_compression/qwen35-4b_v100x1_s42_think-off
+run=results/agqa_compression_v2/qwen35-4b_v100x1_s42_think-off
 cat "$run/examples-compressed-guided.md"
 python3 svt_agent/token_gap.py "$run/guided"
 ```

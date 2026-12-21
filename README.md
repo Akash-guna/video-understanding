@@ -472,3 +472,24 @@ the end, it uploads the local evaluation directory, including its manifest and
 traces, as a W&B artifact. Omit `--wandb-project` to keep the evaluation entirely
 local. A stable W&B run ID is stored inside the result directory, so rerunning a
 resumable evaluation updates the same W&B run.
+
+## Rebuild the paired evaluation tables offline
+
+Use Python 3.10+ from the repository root. Each directory must contain the original
+`per_question.jsonl` from the paired evaluator. The script uses only the standard
+library. No video files, model server, or scheduler are needed.
+
+```bash
+python3 scripts/paired_results.py --expected 488 results/agqa_paired_seed1_prompt3
+setting=qwen35-4b_v100x1_s42_think-off
+python3 scripts/paired_results.py --expected 100 results/agqa_meta/"$setting"/{base,examples,meta,dynamic,hybrid}
+python3 scripts/paired_results.py --expected 100 results/agqa_question_compression/"$setting"/{examples,compressed,guided}
+```
+
+These Bash examples use the original run directories. Substitute your local paths for
+new runs. Keep the two full-example controls separate. The script rejects malformed
+lines, duplicate IDs, incorrect sample sizes and mismatched questions or references.
+It includes failed modes with their recorded metrics and reports errors separately.
+Route counts include missing routes as unrecorded. The pooled pixel difference is
+the mean of individual paired differences, weighted equally per question.
+Raw evaluation logs are not bundled with the repository.

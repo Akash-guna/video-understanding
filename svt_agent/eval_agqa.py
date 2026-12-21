@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import os
 import random
@@ -27,6 +28,9 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .agent import AgentResult, run_agent
+from . import compression
+from .example_selector import add_selector_flags, make_selector
+from .examples import FORMATS, Example, load_examples
 from .frames import VideoFrames
 from .llm import OpenAIChat
 from .svt import SVT
@@ -276,6 +280,11 @@ def compact_metrics(result: AgentResult, gold: Any, wall_s: float) -> dict[str, 
         "relaxed_match": scores["relaxed_match"],
         "stop": result.stop_reason,
         "steps": result.steps,
+        "selection_route": result.selection_route,
+        "compression_accepted": len(result.compression_info.get("accepted_ids", [])),
+        "compression_requested": result.compression_info.get("requested", 0),
+        "compression_rejections": result.compression_info.get("rejections", {}),
+        "examples_used": result.examples_used,
         "llm_calls": summary.get("llm_calls", 0),
         "tool_errors": summary.get("tool_errors", 0),
         "svt_calls": summary.get("svt_calls", 0),
@@ -347,6 +356,12 @@ def run_mode(
     answer_choices: list[str],
     allow_crops: bool,
     max_images_sent: int | None,
+    examples: list[Example] | None = None,
+    examples_format: str = "system",
+    max_examples: int | None = None,
+    dynamic_examples: bool = False,
+    example_selector=None,
+    compressor=None,
 ) -> tuple[dict[str, Any], AgentResult | None]:
     started = time.monotonic()
     try:
@@ -366,6 +381,12 @@ def run_mode(
             answer_choices=answer_choices,
             allow_crops=allow_crops,
             max_images_sent=max_images_sent,
+            examples=examples,
+            examples_format=examples_format,
+            max_examples=max_examples,
+            dynamic_examples=dynamic_examples,
+            example_selector=example_selector,
+            compressor=compressor,
         )
         return compact_metrics(result, gold, time.monotonic() - started), result
     except Exception as error:  # one failed sample must not stop a long benchmark
@@ -407,6 +428,7 @@ def flatten_csv(record: dict[str, Any]) -> dict[str, Any]:
     for mode in ("svt", "video_only"):
         metrics = record[mode]
         for key in (
+            "selection_route", "examples_used", "compression_accepted", "compression_requested",
             "raw_answer", "predicted_answer", "correct", "exact_match",
             "legacy_relaxed_match", "stop", "steps", "llm_calls",
             "tool_errors", "svt_calls", "prompt_tokens", "completion_tokens", "total_tokens",
@@ -579,6 +601,16 @@ def summarize(records: list[dict[str, Any]], config: dict[str, Any], wall_s: flo
     return {
         "config": config,
         "questions_completed": len(records),
+        "compression_stats": {
+            mode: {
+                "accepted": sum(r[mode].get("compression_accepted", 0) for r in records),
+                "requested": sum(r[mode].get("compression_requested", 0) for r in records),
+                "rejection_reasons": dict(Counter(
+                    reason for r in records
+                    for reason in r[mode].get("compression_rejections", {}).values()
+                )),
+            } for mode in ("svt", "video_only")
+        },
         "videos_completed": len({record["video_id"] for record in records}),
         "svt": {
             **{
@@ -639,6 +671,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--svt-system-prompt")
     parser.add_argument("--video-system-prompt")
     parser.add_argument("--max-steps", type=int, default=10)
+    parser.add_argument("--examples", type=Path, default=None,
+                        help="in-context example file; each mode sees only examples whose "
+                             "tools it has")
+    parser.add_argument("--examples-format", choices=FORMATS, default="system")
+    add_selector_flags(parser)
+    parser.add_argument("--max-examples", type=int, default=None)
     parser.add_argument(
         "--max-images-sent", type=int, default=15,
         help="hard per-mode image budget; visual tools disappear when exhausted",
@@ -657,10 +695,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--verbose", action="store_true",
                         help="print the gold, SVT answer, video-only answer, and metrics")
     args = parser.parse_args(argv)
+    compression.validate_format(parser, args)
     if args.max_videos is not None and args.max_videos < 1:
         parser.error("--max-videos must be at least 1")
     if args.questions_per_video < 1:
         parser.error("--questions-per-video must be at least 1")
+    if (args.dynamic_examples or args.example_selector) and not args.examples:
+        parser.error("example selection requires --examples")
+    if args.max_examples is not None and args.max_examples < 0:
+        parser.error("--max-examples must be nonnegative")
     if args.max_images_sent < 0:
         parser.error("--max-images-sent must be nonnegative")
     return args
@@ -674,7 +717,13 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     traces_dir.mkdir(exist_ok=True)
 
     config = {
-        "answer_protocol": "training_vocabulary_submit_answer_v1",
+        # v2: the planner is told its step budget and gets a final submit_answer turn
+        # when it runs out. v3: the query grammar states units and signal-vs-condition.
+        # v4: video tools clamp out-of-range times instead of refusing them, tool results
+        # carry steps_left, empty SVT results say so, the forced answer gets one retry.
+        # Bumped so results from an older protocol are never resumed into a newer one.
+        "answer_protocol": "training_vocabulary_submit_answer_v4",
+        "crop_error_handling": "retry_unknown_entity_v1",
         "question_file": str(args.question_file.resolve()),
         "train_question_file": str(args.train_question_file.resolve()),
         "answer_vocab_file": str(args.answer_vocab_file.resolve()),
@@ -694,6 +743,22 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         "crop_side": args.crop_side,
         "allow_crops": not args.no_crops,
     }
+    if args.examples is not None:
+        # Added only when used, so manifests of earlier runs still match on resume.
+        config.update({
+            "examples": str(args.examples.resolve()),
+            "examples_sha256": hashlib.sha256(args.examples.read_bytes()).hexdigest(),
+            "examples_format": args.examples_format,
+            "max_examples": args.max_examples,
+        })
+    if args.dynamic_examples:
+        config["example_selection"] = "dynamic_v1"
+    elif args.example_selector:
+        config["example_selection"] = f"{args.example_selector}_v1"
+    if args.examples_format == "compressed":
+        config["example_compression"] = "question_conditioned_v2"
+    elif args.examples_format == "guided":
+        config["example_compression"] = "guided_top_two_v2"
     manifest_path = args.out_dir / "manifest.json"
     if manifest_path.exists() and json.loads(manifest_path.read_text()) != config:
         raise ValueError(
@@ -735,8 +800,11 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         reasoning_effort=args.thinking if think else None,
     )
     verifier = OpenAIChat(args.base_url, args.model, thinking=False, max_tokens=256)
+    selector = make_selector(args.example_selector, args.base_url, args.model)
     svt_prompt = read_prompt(args.svt_system_prompt)
+    examples = load_examples(args.examples) if args.examples is not None else None
     video_prompt = read_prompt(args.video_system_prompt)
+    compressor = compression.make_compressor(args.examples_format, args.base_url, args.model)
 
     print(
         f"Eligible videos: {len(available)} | selected: {len(selected)} | "
@@ -786,6 +854,12 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
                 answer_choices=answer_choices,
                 allow_crops=not args.no_crops,
                 max_images_sent=args.max_images_sent,
+                examples=examples,
+                examples_format=args.examples_format,
+                max_examples=args.max_examples,
+                dynamic_examples=args.dynamic_examples,
+                example_selector=selector,
+                compressor=compressor,
             )
             svt_metrics, svt_result = run_mode(
                 "svt", system_prompt=svt_prompt, **common

@@ -8,6 +8,8 @@ temporal clips and spatial crops, which are then examined by a VideoLLM.
 The project optimizes recurring question-time inference cost rather than
 one-time video-indexing cost.
 
+[Reproduce the planner experiments and token analysis](REPRODUCTION.md)
+
 ## Motivation
 
 VideoLLMs cannot economically process every video frame at high resolution.

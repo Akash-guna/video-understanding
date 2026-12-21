@@ -34,6 +34,7 @@ class Reply:
     completion_tokens: int = 0
     latency_s: float = 0.0
     finish_reason: str | None = None
+    reasoning_tokens: int | None = None  # subset of completion tokens, if reported
 
     def as_message(self, keep_reasoning: bool = True) -> dict:
         m: dict = {"role": "assistant", "content": self.content or ""}
@@ -58,6 +59,7 @@ class CallRecord:
     full_frame_images: int = 0
     cropped_images: int = 0
     image_pixels_sent: int = 0
+    reasoning_tokens: int | None = None
 
 
 class CostLog:
@@ -71,7 +73,8 @@ class CostLog:
             image_pixels_sent: int = 0):
         self.calls.append(CallRecord(role, model, reply.prompt_tokens, reply.completion_tokens,
                                      n_images, round(reply.latency_s, 3), len(reply.tool_calls),
-                                     full_frame_images, cropped_images, image_pixels_sent))
+                                     full_frame_images, cropped_images, image_pixels_sent,
+                                     reply.reasoning_tokens))
 
     def summary(self) -> dict:
         out: dict = {
@@ -114,7 +117,8 @@ class OpenAIChat:
         self.sampling = dict(sampling or (QWEN_THINKING if thinking else QWEN_INSTRUCT))
         self.extra_body = extra_body or {}
 
-    def chat(self, messages: list[dict], tools: list[dict] | None = None) -> Reply:
+    def chat(self, messages: list[dict], tools: list[dict] | None = None, *,
+             response_format: dict | None = None) -> Reply:
         s = dict(self.sampling)
         extra = {"top_k": s.pop("top_k"), "min_p": s.pop("min_p"),
                  "repetition_penalty": s.pop("repetition_penalty"),
@@ -122,6 +126,8 @@ class OpenAIChat:
         extra.update(self.extra_body)
         kw = dict(model=self.model, messages=messages, max_tokens=self.max_tokens,
                   extra_body=extra, **s)
+        if response_format is not None:
+            kw["response_format"] = response_format
         if tools:
             kw["tools"] = tools
             kw["tool_choice"] = "auto"
@@ -135,9 +141,10 @@ class OpenAIChat:
         calls = [ToolCall(tc.id, tc.function.name, tc.function.arguments or "{}")
                  for tc in (msg.tool_calls or [])]
         u = r.usage
+        details = getattr(u, "completion_tokens_details", None)
         return Reply(msg.content, calls, reasoning,
                      u.prompt_tokens if u else 0, u.completion_tokens if u else 0,
-                     dt, r.choices[0].finish_reason)
+                     dt, r.choices[0].finish_reason, getattr(details, "reasoning_tokens", None))
 
 
 class ScriptedChat:
@@ -151,7 +158,8 @@ class ScriptedChat:
                  model: str = "scripted"):
         self.script, self.model, self._i = script, model, 0
 
-    def chat(self, messages: list[dict], tools: list[dict] | None = None) -> Reply:
+    def chat(self, messages: list[dict], tools: list[dict] | None = None, *,
+             response_format: dict | None = None) -> Reply:
         if callable(self.script):
             r = self.script(messages, tools)
         else:

@@ -7,6 +7,7 @@ malformed or failed call.
 from __future__ import annotations
 
 import json
+import math
 import re
 
 import numpy as np
@@ -83,8 +84,12 @@ class ToolBox:
                                "such as 'person' or 'person.right_wrist'.",
                 "parameters": {"type": "object", "properties": {
                     "query": {"enum": ["when", "count", "first", "argmin", "argmax"]},
-                    "condition": {"type": "object"},
-                    "signal": {"type": "object"},
+                    "condition": {"type": "object", "description": (
+                        "For when/count/first. An object with an \"op\" key: present, "
+                        "lt, gt, and, or, not; see the system prompt for each shape.")},
+                    "signal": {"type": "object", "description": (
+                        "For argmin/argmax. An object with an \"op\" key: distance, iou, "
+                        "speed, in_region; see the system prompt for each shape.")},
                     "window": {"type": "array", "items": {"type": ["number", "null"]},
                                "minItems": 2, "maxItems": 2},
                     "min_duration": {"type": "number", "minimum": 0},
@@ -224,7 +229,7 @@ class ToolBox:
         rid = f"r{len(self.results) + 1}"
         self.results[rid] = res
         rec.update(ok=True, result_id=rid, parsed=q.model_dump(mode="json"))
-        return {"id": rid, **res.to_compact_json()}
+        return _with_empty_note({"id": rid, **res.to_compact_json()})
 
     def relate(self, args: dict) -> dict:
         assert self.ex is not None
@@ -243,7 +248,7 @@ class ToolBox:
         rid = f"r{len(self.results) + 1}"
         self.results[rid] = res
         rec.update(ok=True, result_id=rid, parsed=args)
-        return {"id": rid, **res.to_compact_json()}
+        return _with_empty_note({"id": rid, **res.to_compact_json()})
 
     def verify(self, result: str, ask: str, limit: int = 3, **_) -> dict:
         assert self.svt is not None and self.frames is not None
@@ -297,64 +302,99 @@ class ToolBox:
     def get_video_info(self, **_) -> dict:
         assert self.frames is not None
         info = self.frames.info()
-        return {"duration": round(info.duration_s, 3), "fps": round(info.fps, 3),
-                "size": [info.width, info.height]}
+        # Round down: a duration rounded up is a time the video does not have, and a model
+        # that asks for exactly that end time would otherwise be refused.
+        return {"duration": _floor3(info.duration_s), "last_frame_s": _floor3(_last_time(info)),
+                "fps": round(info.fps, 3), "size": [info.width, info.height]}
 
+    # The visual tools adjust recoverable arguments (a time just past the end, too many
+    # frames) instead of refusing them, and say so in the result: a refusal costs the
+    # planner a step, and small models tend to repeat the same call.
     def inspect_frames(self, at: list[float], ask: str,
                        crop: dict | None = None, **_) -> dict:
-        if not at or len(at) > 8:
+        assert self.frames is not None
+        if not isinstance(at, list) or not at:
             return self._fail("bad_args", "inspect_frames", {"at": at},
-                              "at must contain 1 to 8 timestamps")
+                              "at must be a list of 1 to 8 timestamps in seconds")
+        try:
+            times = [float(t) for t in at]
+        except (TypeError, ValueError):
+            return self._fail("bad_args", "inspect_frames", {"at": at},
+                              "at must be a list of 1 to 8 timestamps in seconds")
+        notes = []
+        if len(times) > 8:
+            times, notes = times[:8], ["only the first 8 timestamps were used"]
+        last = _last_time(self.frames.info())
+        far = [t for t in times if not -CLAMP_S <= t <= last + CLAMP_S]
+        if far:  # well outside the video: a real mistake (e.g. frames for seconds), not rounding
+            return self._fail("bad_args", "inspect_frames", {"at": at},
+                              f"timestamp {far[0]} outside video duration 0..{_floor3(last)} "
+                              "seconds")
+        clamped = [min(max(t, 0.0), last) for t in times]
+        if clamped != times:
+            notes.append(f"timestamps were clamped to the video, 0..{_floor3(last)} s")
         remaining = self._remaining_images()
         if remaining == 0:
             return self._budget_exhausted()
-        requested = len(at)
+        requested = len(clamped)
         if remaining is not None:
-            at = at[:remaining]
+            clamped = clamped[:remaining]
         try:
-            crops = frames_at_times(self.frames, [float(t) for t in at])
+            crops = frames_at_times(self.frames, clamped)
             crops = self._apply_crop(crops, crop)
         except (TypeError, ValueError, IndexError) as e:
             return self._fail("execution", "inspect_frames", {"at": at}, str(e))
-        return self._inspect(
+        return self._noted(self._inspect(
             crops, ask, "inspect_frames", crop_requested=crop is not None,
-            truncated=requested > len(at),
-        )
+            truncated=requested > len(clamped),
+        ), notes)
 
     def inspect_interval(self, range: list[float], ask: str, n: int = 6,
                          crop: dict | None = None, **_) -> dict:  # noqa: A002
         assert self.frames is not None
         info = self.frames.info()
-        if not isinstance(range, list) or len(range) != 2:
-            return self._fail("bad_args", "inspect_interval", {"range": range},
-                              "range must be [start, end]")
-        start_s, end_s = map(float, range)
-        if not 0 <= start_s < end_s <= info.duration_s:
-            return self._fail(
-                "bad_args", "inspect_interval", {"start_s": start_s, "end_s": end_s},
-                f"interval must satisfy 0 <= start < end <= {info.duration_s:.3f}",
-            )
+        last = _last_time(info)
+        usage = f"range must be [start, end] in seconds within the video, 0..{_floor3(last)}"
+        try:
+            start_s, end_s = (float(value) for value in range)
+            n = int(n)
+        except (TypeError, ValueError):
+            return self._fail("bad_args", "inspect_interval", {"range": range, "n": n}, usage)
+        notes = []
+        clamped = (max(start_s, 0.0), min(end_s, last))
+        if clamped != (start_s, end_s):
+            notes.append(f"range was clamped to the video, 0..{_floor3(last)} s")
+        start_s, end_s = clamped
+        if not start_s < end_s:
+            return self._fail("bad_args", "inspect_interval",
+                              {"start_s": start_s, "end_s": end_s},
+                              usage + ", with start < end; use inspect_frames for one time")
         if not 1 <= n <= 8:
-            return self._fail("bad_args", "inspect_interval", {"n": n},
-                              "n must be between 1 and 8")
+            n = min(max(n, 1), 8)
+            notes.append(f"n was set to {n}; it must be 1 to 8")
         remaining = self._remaining_images()
         if remaining == 0:
             return self._budget_exhausted()
         requested = n
         if remaining is not None:
             n = min(n, remaining)
-        last_time = (info.n_frames - 1) / info.fps
-        timestamps = np.linspace(start_s, min(end_s, last_time), n).tolist()
+        timestamps = np.linspace(start_s, end_s, n).tolist()
         try:
             crops = frames_at_times(self.frames, timestamps)
             crops = self._apply_crop(crops, crop)
         except (TypeError, ValueError, IndexError) as e:
             return self._fail("execution", "inspect_interval", {"start_s": start_s,
                               "end_s": end_s}, str(e))
-        return self._inspect(crops, ask, "inspect_interval",
-                             interval_s=[round(start_s, 3), round(end_s, 3)],
-                             crop_requested=crop is not None,
-                             truncated=requested > n)
+        return self._noted(self._inspect(crops, ask, "inspect_interval",
+                                         interval_s=[round(start_s, 3), round(end_s, 3)],
+                                         crop_requested=crop is not None,
+                                         truncated=requested > n), notes)
+
+    @staticmethod
+    def _noted(out: dict, notes: list[str]) -> dict:
+        if notes:
+            out["note"] = "; ".join(notes)
+        return out
 
     def _apply_crop(self, samples: list[Crop], spec: dict | None) -> list[Crop]:
         if spec is None:
@@ -379,7 +419,10 @@ class ToolBox:
             if not isinstance(entities, list) or not entities or not all(
                     isinstance(entity, str) and entity for entity in entities):
                 raise ValueError("crop entities must be a non-empty string list")
-            entity_boxes = {entity: self.svt.boxes_for(entity) for entity in entities}
+            try:
+                entity_boxes = {entity: self.svt.boxes_for(entity) for entity in entities}
+            except KeyError as exc:
+                raise ValueError(f"{exc.args[0]} Retry with an exact entity name or omit crop.") from exc
         else:
             coordinates = spec["box"]
             if not isinstance(coordinates, list) or len(coordinates) != 4:
@@ -524,6 +567,34 @@ class ToolBox:
             prepared.append(Crop(crop.frame, crop.time_s, img,
                                  source_box=crop.source_box, cropped=crop.cropped))
         return prepared
+
+
+CLAMP_S = 1.0  # timestamps up to this far outside the video are moved inside it
+
+EMPTY_NOTE = ("nothing matched. The detector may have missed the object, or the condition may "
+              "be too strict. Rather than more similar queries, inspect frames to look directly.")
+
+
+def is_empty_result(out: dict) -> bool:
+    """True for an SVT result that found nothing: no times, no matches, or a zero count."""
+
+    if "matches" in out:
+        return not out["matches"]
+    return out.get("at") in (None, []) or out.get("count") == 0
+
+
+def _with_empty_note(out: dict) -> dict:
+    if is_empty_result(out):
+        out["note"] = EMPTY_NOTE
+    return out
+
+
+def _last_time(info) -> float:
+    return (info.n_frames - 1) / info.fps
+
+
+def _floor3(value: float) -> float:
+    return math.floor(value * 1000) / 1000
 
 
 def _parse_verdict(text: str) -> dict:

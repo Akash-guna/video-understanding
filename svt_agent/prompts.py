@@ -2,6 +2,28 @@
 from __future__ import annotations
 
 
+def _query_grammar(person: str, near: str, overlap: str, shown: str, tracked: bool) -> str:
+    speed = f'\n  {{"op":"speed","a":"{person}.right_wrist"}}' if tracked else ""
+    signals = "distance, iou, speed and in_region" if tracked else "distance, iou and in_region"
+    return f'''\
+Signals:
+  {{"op":"distance","a":"{person}.right_wrist","b":"{near}"}}
+  {{"op":"iou","a":"{person}","b":"{overlap}"}}{speed}
+  {{"op":"in_region","a":"{person}","region":[0,0,0.5,1]}}
+Conditions:
+  {{"op":"present","entity":"{shown}"}}
+  {{"op":"lt"|"gt","signal":SIGNAL,"value":NUMBER}}
+  {{"op":"and"|"or","args":[COND,COND]}}  {{"op":"not","arg":COND}}
+Queries:
+  {{"query":"when"|"count"|"first","condition":COND}}
+  {{"query":"argmin"|"argmax","signal":SIGNAL}}
+Optional overrides: "window", "min_duration", "merge_gap".
+distance is in pixels. Add "normalize":"person_height" to a distance signal for
+scale-free values, where below 0.1 is roughly touching. iou and in_region are 0 to 1.
+{signals} are signals: inside a condition, wrap them in lt or gt.
+Every signal and condition is a JSON object with an "op" key, never a string.'''
+
+
 CLASS_SVT = '''\
 An optional trackerless SVT contains per-frame object boxes grouped by class and person
 keypoints. No identity persists across frames.
@@ -16,26 +38,12 @@ one earliest-to-latest interval.
 
 Use query_svt for a known class or geometry query. References are compact strings such as
 "person", "person.right_wrist", or a tracked id in tracked mode.
-Signals:
-  {"op":"distance","a":"person.right_wrist","b":"bag"}
-  {"op":"iou","a":"person","b":"chair"}
-  {"op":"in_region","a":"person","region":[0,0,0.5,1]}
-Conditions:
-  {"op":"present","entity":"clothes"}
-  {"op":"lt"|"gt","signal":SIGNAL,"value":NUMBER}
-  {"op":"and"|"or","args":[COND,COND]}  {"op":"not","arg":COND}
-Queries:
-  {"query":"when"|"count"|"first","condition":COND}
-  {"query":"argmin"|"argmax","signal":SIGNAL}
-Optional overrides: "window", "min_duration", "merge_gap".
-'''
+''' + _query_grammar("person", "bag", "chair", "clothes", tracked=False) + "\n"
 
 TRACKED_SVT = '''\
 An optional tracked SVT contains per-frame boxes and person keypoints. Use list_entities for
 exact ids. Use query_svt with compact references such as "person_1.right_wrist" and "door_1".
-Signals are distance, iou, speed, and in_region. Conditions are present, lt, gt, and, or, not.
-Queries are when, count, first, argmin, and argmax. Use the tool schema for fields.
-'''
+''' + _query_grammar("person_1", "door_1", "ball_1", "door_1", tracked=True) + "\n"
 
 VIDEO = '''\
 You may inspect the video. get_video_info returns duration, fps and size.

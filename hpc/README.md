@@ -266,6 +266,33 @@ up; the download job fetches them again.
 **Licences.** Charades videos are for non-commercial research use only; keep them off
 public storage. Cite AGQA and Action Genome when publishing results.
 
+### Evaluating on AGQA
+
+`hpc/eval_agqa.slurm` starts vLLM once and runs `svt_agent.eval_agqa` for each variant on
+the same seeded questions. Every run also scores the video-only baseline, so the model is
+served with image input on. Results go to
+`results/agqa/<model>_v<videos>x<questions>_s<seed>_think-<mode>/<variant>/`, and the log
+ends with a side-by-side accuracy, token and image table. Rerunning the same settings
+resumes from the questions already answered.
+
+```bash
+sbatch hpc/eval_agqa.slurm                                  # 4B, 20 videos: base vs examples
+MAX_VIDEOS=100 VARIANTS="base examples examples-chat" sbatch hpc/eval_agqa.slurm
+MODEL_KEY=qwen35-9b THINKING=low sbatch hpc/eval_agqa.slurm
+```
+
+To see why a run scored as it did, analyze its folders. This needs only `python3`, so it
+runs on the login node:
+
+```bash
+python3 svt_agent/analyze_agqa.py results/agqa/*/*/              # one report per run + summary
+python3 svt_agent/analyze_agqa.py results/agqa/*/*/ --questions  # + each question's tool calls
+```
+
+The report covers paired accuracy with a sign test, accuracy by question type, how runs
+ended, planner versus inspector tokens, SVT query failures, repeated calls, and how many
+visual inspections looked at a time an SVT result had pointed to.
+
 ## Troubleshooting
 
 | Symptom | Cause | Fix |
@@ -279,3 +306,297 @@ public storage. Cite AGQA and Action Genome when publishing results.
 | vLLM rejects `--language-model-only` | vLLM version too old | `TEXT_ONLY=0 sbatch hpc/smoke.slurm` (serves with image input, more memory) |
 | `tool calls not parsed` | Wrong `--tool-call-parser` for the model | Check the preset in `hpc/common.sh` against the model card |
 | `Invalid account or account/partition combination` | Wrong `--account` | Step 1, then edit the `#SBATCH --account` lines |
+
+### Compare planner examples on AGQA
+
+Run from the repository root after preparing AGQA and the Qwen3.5-4B weights.
+
+```bash
+mkdir -p logs
+MODEL_KEY=qwen35-4b MAX_VIDEOS=100 QUESTIONS_PER_VIDEO=1 SEED=42 THINKING=off \
+  VARIANTS="base examples meta" OUT_ROOT=results/agqa_meta \
+  EXTRA_ARGS="--max-steps 10 --max-images-sent 15" \
+  sbatch --time=06:00:00 hpc/eval_agqa.slurm
+```
+
+| Variant | Bundled planner prompt | Additional worked examples | Strategy guidance |
+|---|---|---|---|
+| base | fewshot | None | Default |
+| examples | fewshot | Tool-compatible system transcripts | Default |
+| meta | fewshot | Same transcripts as examples | Strategy notes and three examples of adapting a plan |
+
+Compare meta with examples to measure the effect of the added guidance.
+All three variants run in both SVT-assisted and video-only modes. The scripts
+use question IDs to check that the runs cover the same questions. Read the
+six-row table with the following command.
+
+```bash
+cat results/agqa_meta/qwen35-4b_v100x1_s42_think-off/base-examples-meta.md
+```
+
+### Explain the paired token gap
+
+Run this on the login node with Python 3 and an existing evaluation directory.
+It reads `per_question.jsonl` and the two saved traces for each question.
+No model or GPU is needed.
+
+```bash
+run=results/agqa_meta/qwen35-4b_v100x1_s42_think-off/meta
+python3 svt_agent/token_gap.py "$run" --csv "$run/token_gap.csv"
+```
+
+Positive values mean more tokens for SVT. This reverses the savings convention
+in Table 3. Check the number of excluded pairs before comparing averages.
+The input and generated output gaps sum to the total. Visual model input may
+include image tokens. The counts measure reported token volume, which may
+include cached prompts, so they cannot establish compute time or dollar cost.
+
+For each question, match planner calls by ordinal position up to the shorter
+run length, including any forced answer calls. This controls for the number of
+turns in the matched portion. The actions at the same position can differ.
+The components partition the gap exactly before rounding.
+
+- The first prompt size is a reference level. For M matched calls, count
+  it once initially and M-1 times on follow-ups. It includes tool schemas,
+  instructions, any examples and the question.
+- Net growth sums each matched follow-up prompt's deviation from that
+  reference. A schema removal can make this negative.
+- Count generated output separately. All input and output beyond M enter
+  the unmatched rows, including any accumulated history in those prompts.
+- Example selector and compressor inputs and outputs have their own rows. The final two rows
+  cover the remaining calls outside the planner.
+
+The action breakdown partitions matched growth. If the prompt grows by 100
+tokens between calls one and two of four matched calls, that change contributes
+300 tokens. A later decrease offsets it from that point onward. Each change is
+grouped by the previous assistant action, including a combined label for
+multiple tools. Changes can also reflect assistant messages, tool schemas
+or forced-answer instructions. The labels describe associations and cannot
+isolate the size or causal effect of a particular tool result.
+
+The CSV has one row per complete pair. The `after_*` columns sum to `growth`.
+The optional `planner_reasoning_gap` is already included in completions.
+It is blank unless both sides report reasoning usage for every planner call.
+Old traces still support the rest of the analysis. A thinking setting alone
+does not establish a reasoning-token count.
+
+### Compare dynamic demonstration selection with all examples
+
+From the project root on HPC, run the paired evaluation on the same seeded
+questions used for the meta comparison. Completed runs with matching manifests
+under this output root resume automatically.
+
+```bash
+mkdir -p logs
+MODEL_KEY=qwen35-4b MAX_VIDEOS=100 QUESTIONS_PER_VIDEO=1 SEED=42 THINKING=off \
+  VARIANTS="examples dynamic" OUT_ROOT=results/agqa_meta \
+  EXTRA_ARGS="--max-steps 10 --max-images-sent 15" \
+  sbatch --time=06:00:00 hpc/eval_agqa.slurm
+```
+
+Read the results after the job finishes.
+
+```bash
+run=results/agqa_meta/qwen35-4b_v100x1_s42_think-off
+cat "$run/examples-dynamic.md"
+python3 svt_agent/token_gap.py "$run/dynamic" --csv "$run/dynamic/token_gap.csv"
+```
+
+Both variants use system transcripts. The dynamic variant first filters by
+available tools, then matches the question to demonstration questions using
+keywords for counting, appearance, temporal order, time boundaries, object
+interaction and general activity. A compound question can select two examples.
+If no category matches, the selector uses word overlap or a general activity
+example. Ties preserve file order. Selection requires no model call or label.
+Only one bundled demonstration supports video-only mode, so that prompt stays
+the same across both variants.
+
+For a single run, pass `--examples svt_agent/examples.json --dynamic-examples`
+to either `svt_agent.run` or `svt_agent.eval_agqa`. Use `--max-examples 1` to
+limit selection to one. The default dynamic cap is two. Without the dynamic
+flag the original file-order behavior applies. Inspect `example_questions`
+and `examples_used` in each trace to audit what the agent saw. The built-in
+few-shot instructions and tool definitions are unchanged.
+
+### Compare rules, hybrid selection and LLM selection
+
+The `hybrid` and `llm` variants reuse the served planner model for a separate
+text-only request before planning. Both first discard examples using unavailable
+tools. If fewer than two candidates remain, the selector skips inference.
+This includes the bundled video-only case.
+
+- `dynamic` uses the existing keyword rules.
+- `hybrid` uses rules when the question has one specific intent and exactly
+  one example has that same intent alone. Missing, generic activity, ambiguous
+  and compound matches go to the model.
+- `llm` asks the model whenever there is a choice.
+
+The selector sees the incoming question and candidate IDs, questions and
+tool names. It receives no video, answer labels or example results. It returns
+one or two IDs by default. Thinking is off, temperature is zero and the
+output limit is 32 tokens. Invalid IDs, malformed responses and request errors
+fall back to the dynamic rules. The selection request does not consume a
+planner step. Completed calls count toward total tokens and model latency,
+including replies that triggered fallback. Request timeouts contribute to
+wall time but have no reported token usage.
+
+Run from the HPC project directory. Existing compatible runs resume under
+the same root. To repeat all variants from scratch use a fresh output root.
+
+```bash
+mkdir -p logs
+MODEL_KEY=qwen35-4b MAX_VIDEOS=100 QUESTIONS_PER_VIDEO=1 SEED=42 THINKING=off \
+  VARIANTS="examples dynamic hybrid llm" OUT_ROOT=results/agqa_meta \
+  EXTRA_ARGS="--max-steps 10 --max-images-sent 15" \
+  sbatch --time=06:00:00 hpc/eval_agqa.slurm
+```
+
+After the job finishes, inspect the all-question and common error-free tables.
+
+```bash
+run=results/agqa_meta/qwen35-4b_v100x1_s42_think-off
+cat "$run/examples-dynamic-hybrid-llm.md"
+python3 svt_agent/token_gap.py "$run/hybrid" --csv "$run/hybrid/token_gap.csv"
+```
+
+The second table excludes a question across all variants if either mode in any
+variant recorded an evaluation error. It includes rule fallbacks. Mean selector
+tokens average over all included questions, including zero-call cases. Check
+`selection_route`, `example_questions` and `cost.summary.selector` in the trace
+for individual decisions. For either Python CLI, pass
+`--examples svt_agent/examples.json --example-selector hybrid` or use
+`--example-selector llm` in place of `--example-selector hybrid`.
+
+### Compress demonstrations for each question
+
+The `compressed` variant sends the current question and every compatible
+demonstration in one request to the served planner model before the first
+planning turn. Each mode runs independently. The model sees no target answer,
+answer vocabulary, video frames or evaluation metadata. It is asked to keep
+more detail for relevant examples and condense the others to short clauses.
+The renderer keeps each original question, ordered tool names and final answer.
+It replaces detailed arguments and results with the generated evidence summary.
+Each question gets fresh summaries, reused only within that planner conversation.
+
+```bash
+mkdir -p logs
+MODEL_KEY=qwen35-4b MAX_VIDEOS=100 QUESTIONS_PER_VIDEO=1 SEED=42 THINKING=off \
+  VARIANTS="examples compressed" OUT_ROOT=results/agqa_compression_v2 \
+  EXTRA_ARGS="--max-steps 10 --max-images-sent 15" \
+  sbatch --time=06:00:00 hpc/eval_agqa.slurm
+```
+
+Use one writer per variant directory. Existing compatible runs resume.
+If this directory already contains a static compression run, set a fresh
+`OUT_ROOT` for both variants. The manifest distinguishes question-conditioned
+compression from the earlier cached version.
+
+```bash
+run=results/agqa_compression_v2/qwen35-4b_v100x1_s42_think-off
+cat "$run/examples-compressed.md"
+python3 svt_agent/token_gap.py "$run/compressed"
+python3 svt_agent/analyze_agqa.py "$run/examples" "$run/compressed"
+```
+
+Compression uses temperature zero, thinking off and a 512-token output limit.
+Its input and output tokens and model latency count toward each question's
+totals. The extra call does not use a planner step. The model receives a JSON schema for the compatible example IDs.
+Each rejected summary keeps its original transcript while other valid
+summaries remain compressed. If the full response cannot be parsed or the
+request fails, the planner gets the original demonstrations. The comparison
+table reports accepted summaries, fallback questions and compressor tokens.
+A timeout contributes to wall time but has no reported token usage. The
+system prompt in each trace shows the actual summaries. Review these for
+factual consistency, since the validation checks structure and length only.
+The same mode is available in both CLIs with
+`--examples svt_agent/examples.json --examples-format compressed`.
+
+### Keep the two closest demonstrations in full
+
+The `guided` variant ranks compatible examples by the reasoning task, evidence
+needed and tool sequence for each question. One request returns two ranked
+IDs and summaries of the remaining examples. The agent copies both full
+transcripts from the library, including arguments, tool results and answers.
+It instructs the planner to follow the first template, use the second for
+complementary steps or recovery, and adapt both to the current evidence.
+The prompt guides the planner without enforcing a fixed sequence.
+
+With the bundled library, SVT receives two complete demonstrations and four
+brief references. Video-only receives its single eligible transcript and skips
+the ranking call. Invalid rankings fall back to two rule-based choices.
+An invalid summary falls back to the stored strategy note when available.
+The traces record the full demonstration questions in rank order under
+`guided_templates`, along with the actual prompt and `selection_route`.
+The ranking and summarization call is charged to the compressor role.
+
+For a fresh comparison of all three variants, run the following from the
+project root. The default output directory is separate from job 85064.
+
+```bash
+bash hpc/submit_compression.sh
+```
+
+The equivalent explicit submission follows.
+
+```bash
+mkdir -p logs
+MODEL_KEY=qwen35-4b MAX_VIDEOS=100 QUESTIONS_PER_VIDEO=1 SEED=42 THINKING=off \
+  VARIANTS="examples compressed guided" OUT_ROOT=results/agqa_compression_v2 \
+  EXTRA_ARGS="--max-steps 10 --max-images-sent 15" \
+  sbatch --time=06:00:00 hpc/eval_agqa.slurm
+```
+
+Run `python3 hpc/check_eval.py` during or after evaluation for rejection counts.
+Each saved trace has a `compression_info` field with the compressor response,
+original example IDs, finish reason and any validation issues. The per-question
+metrics omit the raw text. The summary reports accepted and requested counts
+and rejection reasons under `compression_stats`. The two full guided templates
+are excluded from the summary denominator. A response-level failure counts
+once even when it prevents several summaries. An unknown crop label now
+returns a tool error so the agent may retry with an exact label or full frame.
+
+After completion, read the comparison and paired token breakdown.
+
+```bash
+run=results/agqa_compression_v2/qwen35-4b_v100x1_s42_think-off
+cat "$run/examples-compressed-guided.md"
+python3 svt_agent/token_gap.py "$run/guided"
+```
+
+To run just this variant set `VARIANTS="guided"`. For either Python CLI, use
+`--examples svt_agent/examples.json --examples-format guided`.
+
+### Diagnose an AGQA evaluation
+
+From the HPC project root, run the following on the login node. The checker
+uses standard-library Python and reads job metadata, logs and results.
+
+```bash
+python3 hpc/check_eval.py
+```
+
+It selects the highest job ID among recent `eval-agqa` jobs and local logs.
+Pass a job ID for a particular submission, or inspect an output directory
+without Slurm. The files reflect current progress if a later job resumed there.
+
+```bash
+python3 hpc/check_eval.py 123456
+python3 hpc/check_eval.py --run-dir results/agqa_question_compression/qwen35-4b_v100x1_s42_think-off
+```
+
+The checker reports scheduler status, the current checkout, startup errors,
+per-variant progress, malformed records, duplicate IDs, mode errors and
+summary mismatches. An incomplete line during a running job may be a write
+in progress. Recheck after completion. The script never resubmits jobs or
+changes result files.
+
+New submissions append diagnostics to `logs/eval_agqa_<jobid>.out` on normal
+shell exit, including failures, while preserving the job's original exit code.
+Hard kills may skip this hook. Use the standalone checker for older jobs or
+timeouts. If the existing checkout predates the checker, run it directly from
+the fetched branch without switching the working tree.
+
+```bash
+git fetch origin feature/compressed-examples &&
+  git show FETCH_HEAD:hpc/check_eval.py | python3 -
+```

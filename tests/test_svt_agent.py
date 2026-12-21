@@ -71,6 +71,84 @@ def test_schema_errors_are_readable():
     assert "signal" in str(e.value)
 
 
+@pytest.mark.parametrize("args, says", [
+    # Queries Qwen3.5-4B sent in a tracked-mode GPU smoke test, with no "op" anywhere.
+    ({"query": "first", "condition": {"and": [
+        {"signal": "person_1.right_wrist.in_region", "in_region": True}]}},
+     'condition is missing "op"'),
+    ({"query": "argmin", "signal": {"entity": "person_1.right_ankle", "distance_to": "ball_1"}},
+     'signal is missing "op"'),
+    ({"query": "first", "condition": {"op": "near"}}, "condition has unknown op 'near'"),
+])
+def test_compact_errors_show_the_expected_shape(args, says):
+    with pytest.raises(ValueError) as error:
+        dsl.parse_compact_query(args)
+    message = str(error.value)
+    assert says in message and '"op":' in message and "e.g." in message
+
+
+@pytest.mark.parametrize("bad", [
+    # From the qwen35-4b AGQA run: signals placed where a condition belongs.
+    {"op": "distance", "a": "person", "b": "television"},
+    {"op": "distance", "signal": {"op": "distance", "a": "person.right_wrist", "b": "book"},
+     "value": 0.5},
+    {"op": "in_region", "a": "person", "region": [0, 0, 1, 1]},
+])
+def test_signal_used_as_condition_says_how_to_wrap_it(bad):
+    query = {"query": "when", "condition": {"op": "and", "args": [
+        {"op": "present", "entity": "person"}, bad]}}
+    with pytest.raises(ValueError, match=f"'{bad['op']}' is a signal, not a condition") as e:
+        dsl.parse_compact_query(query)
+    assert '{"op":"lt","value":0.1,"signal":{"op":"' + bad["op"] in str(e.value)
+
+
+def test_condition_string_with_trailing_text_is_accepted():
+    condition = {"op": "present", "entity": "door_1"}
+    query = dsl.parse_compact_query({"query": "when", "condition": json.dumps(condition) + "}"})
+    assert query == dsl.parse_compact_query({"query": "when", "condition": condition})
+
+
+def test_condition_string_that_is_not_json_says_so():
+    with pytest.raises(ValueError, match="string that is not valid JSON.*not a string"):
+        dsl.parse_compact_query({"query": "when", "condition": '{"op": "present", entity'})
+
+
+def test_unknown_class_points_to_the_video_tools(tmp_path):
+    path = tmp_path / "trackerless.svt.jsonl"
+    path.write_text(
+        json.dumps({"_meta": {"fps": 1, "width": 20, "height": 20, "n_frames": 1}})
+        + "\n" + json.dumps({"frame": 0, "cls": "person", "box": [0, 0, 10, 10]}) + "\n"
+    )
+    with pytest.raises(KeyError, match="no 'television' in this video.*video tools"):
+        Executor(SVT.load(path)).run({"query": "when", "condition": {
+            "op": "present", "a": {"entity": "television"}}})
+
+
+def test_class_prompt_states_distance_units_and_omits_speed():
+    from svt_agent.prompts import planner_system
+
+    prompt = planner_system("fewshot", svt_mode="class")
+    assert "distance is in pixels" in prompt and '"normalize":"person_height"' in prompt
+    assert "speed" not in prompt
+
+
+def test_compact_condition_sent_as_json_string_is_accepted(svt):
+    condition = {"op": "lt", "value": 0.1, "signal": {
+        "op": "distance", "a": "person_1.right_wrist", "b": "door_1"}}
+    query = dsl.parse_compact_query({"query": "count", "condition": json.dumps(condition)})
+    assert query == dsl.parse_compact_query({"query": "count", "condition": condition})
+
+
+def test_tracked_prompt_spells_out_the_query_grammar():
+    from svt_agent.prompts import planner_system
+
+    prompt = planner_system("fewshot", svt_mode="tracked")
+    for shape in ('{"op":"distance","a":"person_1.right_wrist"', '{"op":"speed"',
+                  '{"op":"present","entity":', '{"query":"argmin"|"argmax","signal":SIGNAL}'):
+        assert shape in prompt
+    assert '"op":"speed"' not in planner_system("fewshot", svt_mode="class")
+
+
 def test_unknown_part_message(svt):
     with pytest.raises(ValueError, match="Available"):
         Executor(svt).run({"q": {"query": "argmin", "signal": {
@@ -245,12 +323,107 @@ def test_submit_answer_is_terminal_and_canonical(svt):
 
 def test_plain_text_answer_is_rejected_when_choices_are_required(svt):
     result = run_agent(
-        "What did they take?", svt, ScriptedChat([Reply("The person took a bag.")]),
+        "What did they take?", svt, ScriptedChat([
+            Reply("The person took a bag."),
+            Reply("Still a bag."), Reply("A bag."),  # ignores the final turn and its retry
+        ]),
         verify=False, answer_choices=["bag", "shoe"], max_steps=1,
     )
     assert result.answer is None
-    assert result.raw_answer == "The person took a bag."
+    assert result.raw_answer == "A bag."
     assert result.stop_reason == "missing_submit_answer"
+
+
+def _query_forever(answer_reply):
+    """A planner that keeps querying until only submit_answer is offered."""
+
+    offered = []
+
+    def planner(messages, tools):
+        names = [t["function"]["name"] for t in tools or []]
+        offered.append(names)
+        if names and names != ["submit_answer"] or (not names and len(offered) < 3):
+            return Reply(None, [ToolCall(f"q{len(offered)}", "list_entities", "{}")])
+        return answer_reply
+    return planner, offered
+
+
+def test_runs_out_of_steps_get_a_final_submit_turn(svt):
+    planner, offered = _query_forever(Reply(None, [ToolCall(
+        "final", "submit_answer", json.dumps({"answer": "shoe"}))]))
+    result = run_agent("What did they take?", svt, ScriptedChat(planner), verify=False,
+                       answer_choices=["bag", "shoe"], max_steps=3)
+    assert offered[-1] == ["submit_answer"] and len(offered) == 4
+    assert result.answer == "shoe" and result.stop_reason == "forced_answer"
+    assert result.steps == 3
+    assert "at most 3 replies with tool calls" in result.messages[0]["content"]
+    assert "no steps left" in result.messages[-3]["content"]
+
+
+def test_final_turn_without_a_valid_label_stays_unanswered(svt):
+    planner, _ = _query_forever(Reply(None, [ToolCall(
+        "final", "submit_answer", json.dumps({"answer": "lamp"}))]))
+    result = run_agent("q", svt, ScriptedChat(planner), verify=False,
+                       answer_choices=["bag", "shoe"], max_steps=2)
+    assert result.answer is None and result.stop_reason == "max_steps"
+    assert result.cost["tool_errors"][-1]["kind"] == "invalid_answer"
+
+
+def test_free_text_runs_get_a_final_plain_answer(svt):
+    planner, offered = _query_forever(Reply("a ball"))
+    result = run_agent("q", svt, ScriptedChat(planner), verify=False, max_steps=2)
+    assert offered[-1] == [] and result.answer == "a ball"
+    assert result.stop_reason == "forced_answer"
+
+
+def test_tool_results_count_down_the_steps(svt):
+    planner, _ = _query_forever(Reply(None, [ToolCall(
+        "final", "submit_answer", json.dumps({"answer": "bag"}))]))
+    result = run_agent("q", svt, ScriptedChat(planner), verify=False,
+                       answer_choices=["bag", "shoe"], max_steps=3)
+    left = [json.loads(m["content"]).get("steps_left") for m in result.messages
+            if m["role"] == "tool"]
+    assert left[:3] == [2, 1, 0]
+
+
+def test_invalid_forced_label_gets_one_retry(svt):
+    replies = iter(["lamp", "shoe"])
+
+    def answer(messages, tools):
+        if [t["function"]["name"] for t in tools or []] == ["submit_answer"]:
+            return Reply(None, [ToolCall("f", "submit_answer",
+                                         json.dumps({"answer": next(replies)}))])
+        return Reply(None, [ToolCall("q", "list_entities", "{}")])
+
+    result = run_agent("q", svt, ScriptedChat(answer), verify=False,
+                       answer_choices=["bag", "shoe"], max_steps=2)
+    assert result.answer == "shoe" and result.stop_reason == "forced_answer"
+    assert any("Not accepted" in str(m.get("content")) for m in result.messages)
+
+
+def test_empty_svt_result_says_to_look_instead(svt):
+    from svt_agent.llm import CostLog
+    from svt_agent.tools import ToolBox
+
+    box = ToolBox(svt, CostLog())
+    never = {"query": "when", "condition": {"op": "lt", "value": -1, "signal": {
+        "op": "distance", "a": "person_1.right_wrist", "b": "door_1"}}}
+    out = box.call("query_svt", json.dumps(never))
+    assert out["at"] == [] and "inspect frames" in out["note"]
+    hit = dsl.compact_from_internal(gold("touch_count"))
+    assert "note" not in box.call("query_svt", json.dumps(hit))
+
+
+def test_answering_within_budget_has_no_extra_turn(svt):
+    calls = []
+
+    def planner(messages, tools):
+        calls.append(1)
+        return Reply(None, [ToolCall("a", "submit_answer", json.dumps({"answer": "bag"}))])
+
+    result = run_agent("q", svt, ScriptedChat(planner), verify=False,
+                       answer_choices=["bag", "shoe"], max_steps=3)
+    assert len(calls) == 1 and result.stop_reason == "answered"
 
 
 def test_plain_text_answer_gets_one_structured_retry(svt):
@@ -317,7 +490,8 @@ def test_system_prompt_can_be_overridden(svt):
         return Reply("done")
 
     run_agent("q", svt, ScriptedChat(planner), verify=False, system_prompt="custom prompt")
-    assert seen == ["custom prompt"]
+    # Runtime limits are appended to any prompt, since the model must know them.
+    assert seen[0].startswith("custom prompt\n\n") and "at most 8 replies" in seen[0]
 
 
 def test_bundled_system_prompt_matches_default_hybrid_prompt():

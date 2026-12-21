@@ -46,7 +46,20 @@ def load_run(run_dir: Path) -> dict | None:
     results = run_dir / "per_question.jsonl"
     if not results.is_file():
         return None
-    records = [json.loads(line) for line in results.read_text().splitlines() if line.strip()]
+    records = []
+    seen = set()
+    for number, line in enumerate(results.read_text().splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+            key = record["question_id"]
+            if not isinstance(key, str) or not key or key in seen:
+                raise ValueError(f"invalid or duplicate question ID {key!r}")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"{results}:{number}: {exc}") from exc
+        seen.add(key)
+        records.append(record)
     manifest = run_dir / "manifest.json"
     config = json.loads(manifest.read_text()) if manifest.is_file() else {}
     traces = {}

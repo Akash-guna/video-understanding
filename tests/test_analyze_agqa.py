@@ -141,3 +141,10 @@ def test_runs_with_the_standard_library_only():
     imported |= {node.module.split(".")[0] for node in ast.walk(tree)
                  if isinstance(node, ast.ImportFrom) and node.module}
     assert imported <= {"__future__", "argparse", "json", "math", "collections", "pathlib"}
+
+
+@pytest.mark.parametrize("second", ["{", '{"question_id":"q"}'])
+def test_invalid_run_reports_line(tmp_path, second):
+    (tmp_path / "per_question.jsonl").write_text('{"question_id":"q"}\n' + second)
+    with pytest.raises(ValueError, match="jsonl:2:"):
+        az.load_run(tmp_path)
